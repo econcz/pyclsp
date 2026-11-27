@@ -1,10 +1,4 @@
-import warnings
-import copy
-import numbers
 import numpy        as np
-import scipy.linalg as la
-import scipy.stats  as stats
-import cvxpy        as cp
 from types          import MethodType
 from .errors        import CLSPError
 from .utils         import CLSPCanonicalForm, CLSPCorrelogram, CLSPTTest
@@ -145,9 +139,12 @@ class CLSP:
             Statuses of the last solve: "step1" (bounded Step 1), "rho"
             (w* fit), "final" (Step 2), "solver" (Step 2 solver used;
             "none (anchor feasible)" if the feasible anchor zhat0 was
-            returned without a solver), "retry" (reason of a CLARABEL
+            returned without a solver, "none (no equality rows)" for a
+            system without rows or columns, whose exact minimizer is the
+            clipped anchor), "retry" (reason of a CLARABEL
             retry), "polish" (α = 1 solution polished on its active set;
-            None if Step 2 is skipped), "tol_v" (verification tolerance),
+            None if Step 2 is skipped), "tol_v" (bound tolerance of the
+            verification),
             the achieved errors "kkt_error" (Step 1 KKT), "bound_error"
             (bounds) and "eq_error" (‖A_k·z - w*‖₂), and "scale" (column
             scaling).

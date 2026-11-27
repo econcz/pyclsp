@@ -10,9 +10,11 @@ import io
 import os
 import sys
 import contextlib
+import datetime
 import itertools
 import traceback
 import warnings
+from   fractions      import Fraction
 from   pathlib        import Path
 import numpy          as np
 import cvxpy          as cp
@@ -20,7 +22,7 @@ from   scipy.optimize import lsq_linear
 
 ROOT      = Path(__file__).resolve().parents[1]
 INSTALLED = os.environ.get("CLSP_TEST_INSTALLED") == "1"
-if not INSTALLED:                                    # test the repo copy
+if not INSTALLED:                                      # test the repo copy
     sys.path.insert(0, str(ROOT))
 import clsp                                          # noqa: E402
 import clsp.solver                                   # noqa: E402
@@ -28,12 +30,12 @@ from   clsp           import CLSP                    # noqa: E402
 from   clsp.errors    import CLSPError               # noqa: E402
 
 EPS      = np.finfo(float).eps
-TOL      = 1e-8                                      # numerical tolerance
-X_AP     = np.array([[.50, .25, .25],                # known AP case
+TOL      = 1e-8                                        # numerical tolerance
+X_AP     = np.array([[.50, .25, .25],                  # known AP case
                      [.25, 4.75, 5.0],
                      [.25, 5.0, 4.75]])
-B_AP     = np.r_[X_AP.sum(1), X_AP.sum(0)]           # [1,10,10,1,10,10]
-X_AP_NN  = np.array([[0.0, .50, .50],                # min-norm, x ≥ 0
+B_AP     = np.r_[X_AP.sum(1), X_AP.sum(0)]             # [1,10,10,1,10,10]
+X_AP_NN  = np.array([[0.0, .50, .50],                  # min-norm, x ≥ 0
                      [.50, 4.75, 4.75],
                      [.50, 4.75, 4.75]])
 CLARABEL = dict(solver=cp.CLARABEL, tol_gap_abs=1e-12, tol_gap_rel=1e-12,
@@ -63,7 +65,7 @@ def _svd_matrix(rng, n_row, n_col, s):
 
 def _bounded_ls(A, b, lb, ub):
     """Bounded least squares (BVLS): z and the residual norm ‖b - Az‖."""
-    eq     = lb == ub                                # BVLS needs lb < ub
+    eq     = lb == ub                                  # BVLS needs lb < ub
     z      = np.where(eq, lb, 0.0)
     res    = lsq_linear(A[:, ~eq], b - A[:, eq] @ lb[eq],
                         bounds=(lb[~eq], ub[~eq]), method="bvls",
@@ -79,7 +81,7 @@ def _cvx_closest(z0, A, w, lb, ub, l2=False):
     con += [z[i] >= lb[i] for i in np.flatnonzero(np.isfinite(lb))]
     con += [z[i] <= ub[i] for i in np.flatnonzero(np.isfinite(ub))]
     f   = cp.norm(z - z0, 2) if l2 else cp.sum_squares(z - z0)
-    with warnings.catch_warnings():                  # status not needed
+    with warnings.catch_warnings():                    # status not needed
         warnings.simplefilter("ignore", UserWarning)
         cp.Problem(cp.Minimize(f), con).solve(**CLARABEL)
     return z.value
@@ -119,7 +121,7 @@ def test_canonical_form_ap():
     c    = CLSP().solve(problem="ap", m=m, p=p, b=b, final=False)
     assert c.A.shape == (m + p, m * p)
     assert _close(c.A, _ap_matrix(m, p), 0.0)
-    assert _close(c.A @ X.reshape(-1), b, 1e-12)     # row-major vec
+    assert _close(c.A @ X.reshape(-1), b, 1e-12)       # row-major vec
     assert c.x.shape == (m, p)
     assert _close(c.x, c.z[:m * p].reshape(m, p), 0.0)
 
@@ -131,10 +133,10 @@ def test_step1_full_row_rank():
     b   = rng.standard_normal(4)
     c   = CLSP().solve(C=C, M=M, b=b, final=False)
     assert _close(c.zhat, _min_norm(np.vstack([C, M]), b))
-    assert _close(c.A @ c.zhat, b)                   # consistent
+    assert _close(c.A @ c.zhat, b)                     # consistent
 
 def test_step1_rank_deficient_consistent():
-    c = _ap()                                        # rank 5 of 6 rows
+    c = _ap()                                          # rank 5 of 6 rows
     A = _ap_matrix(3, 3)
     assert np.linalg.matrix_rank(A) == 5
     assert _close(c.zhat, _min_norm(A, B_AP))
@@ -148,18 +150,18 @@ def test_step1_diagonal_Z_matches_old_formula():
     Z   = np.diag([1.0, 1.0, 0.0, 1.0, 1.0, 0.0])
     old = np.linalg.pinv(Z @ A.T @ A @ Z) @ Z @ A.T @ b
     c   = CLSP().solve(C=A, b=b, Z=Z, final=False)
-    assert _close(c.zhat, old)                       # 4.0.1 formula
-    assert _close(c.zhat[[2, 5]], 0.0)               # outside range(Z)
+    assert _close(c.zhat, old)                         # 4.0.1 formula
+    assert _close(c.zhat[[2, 5]], 0.0)                 # outside range(Z)
 
 def test_step1_projector_Z():
     rng = np.random.default_rng(4)
     A   = rng.standard_normal((3, 6))
     b   = rng.standard_normal(3)
     U   = np.linalg.qr(rng.standard_normal((6, 4)))[0]
-    Z   = U @ U.T                                    # non-diagonal projector
+    Z   = U @ U.T                                      # non-diagonal projector
     c   = CLSP().solve(C=A, b=b, Z=Z, final=False)
     assert _close(c.zhat, _min_norm(A @ Z, b))
-    assert _close(Z @ c.zhat, c.zhat)                # zhat ∈ range(Z)
+    assert _close(Z @ c.zhat, c.zhat)                  # zhat ∈ range(Z)
 
 # 3. rcond
 def test_rcond_default_cutoff():
@@ -170,16 +172,16 @@ def test_rcond_default_cutoff():
     assert 1e-9 < cutoff < 1e-3
     c      = CLSP().solve(C=A, b=b, final=False)
     assert _close(c.zhat, _tsvd(A, b, cutoff))
-    assert np.linalg.norm(c.zhat) < 1e4              # 1/1e-9 not inverted
+    assert np.linalg.norm(c.zhat) < 1e4                # 1/1e-9 not inverted
 
 def test_rcond_float_truncates():
     rng = np.random.default_rng(6)
     A   = _svd_matrix(rng, 4, 6, [1.0, 0.6, 0.3, 0.1])
     b   = rng.standard_normal(4)
     c   = CLSP().solve(C=A, b=b, rcond=0.5, final=False)
-    ref = _tsvd(A, b, 0.5)                           # keeps 1.0 and 0.6
+    ref = _tsvd(A, b, 0.5)                             # keeps 1.0 and 0.6
     assert _close(c.zhat, ref)
-    assert not _close(ref, _min_norm(A, b), 1e-3)    # truncation matters
+    assert not _close(ref, _min_norm(A, b), 1e-3)      # truncation matters
 
 # 4. Residual-sign iteration (r > 1)
 def _consistent_general(seed, k=2, l=3, n=7):
@@ -211,7 +213,7 @@ def test_r_consistent_equals_r1():
 def test_r_signs_do_not_change_x():
     rng  = np.random.default_rng(8)
     C, M = rng.standard_normal((2, 5)), rng.standard_normal((4, 5))
-    b    = rng.standard_normal(6)                    # inconsistent M rows
+    b    = rng.standard_normal(6)                      # inconsistent M rows
     ref  = _sign_free_reference(C, M, b)
     for s in ([1, 1, 1, 1], [-1, -1, -1, -1], [1, -1, 1, -1], [-1, 1, 1, 1]):
         c = CLSP()
@@ -256,7 +258,7 @@ def test_bounds_ap_nonnegative():
     A   = _ap_matrix(3, 3)
     ref = _cvx_closest(np.zeros(9), A, B_AP, np.zeros(9), np.full(9, np.inf))
     assert _close(c.x, X_AP_NN)
-    assert _close(ref, X_AP_NN, 1e-6)                # min-norm, z ≥ 0
+    assert _close(ref, X_AP_NN, 1e-6)                  # min-norm, z ≥ 0
     assert _close(c.A @ c.z, B_AP)
     assert c.fixed.dtype == bool and c.fixed.shape == (c.A.shape[1],)
     assert np.issubdtype(c.fixed_at.dtype, np.integer)
@@ -271,7 +273,7 @@ def test_bounds_ap_list_forms():
         assert _close(_ap(bounds=bounds).x, x_pair), f"bounds={bounds!r}"
 
 def test_bounds_ap_single_variable():
-    bounds = [(0, None)] + [(None, None)] * 8        # only x[0,0] ≥ 0
+    bounds = [(0, None)] + [(None, None)] * 8          # only x[0,0] ≥ 0
     c      = _ap(bounds=bounds)
     lb     = np.r_[0.0, np.full(8, -np.inf)]
     ref    = _cvx_closest(np.zeros(9), _ap_matrix(3, 3), B_AP, lb,
@@ -281,12 +283,12 @@ def test_bounds_ap_single_variable():
 
 def test_bounds_ap_upper():
     x_free = _ap().x
-    c      = _ap(bounds=(None, 4.5))                 # inactive (max 13/3)
+    c      = _ap(bounds=(None, 4.5))                   # inactive (max 13/3)
     assert np.max(c.x) <= 4.5 + TOL and _close(c.x, x_free)
     assert _close(c.A @ c.z, B_AP)
-    c      = _ap(bounds=(None, 4.0))                 # active on x[1:,1:]
+    c      = _ap(bounds=(None, 4.0))                   # active on x[1:,1:]
     assert np.max(c.x) <= 4.0 + TOL
-    assert _close(c.A @ c.z, B_AP)                   # feasibility kept
+    assert _close(c.A @ c.z, B_AP)                     # feasibility kept
     assert _close(c.x, [[-3, 2, 2], [2, 4, 4], [2, 4, 4]])
     assert c.fixed[:9].sum() == 4
 
@@ -300,8 +302,9 @@ def _slack_problem(seed):
     return C, S, M, b
 
 def test_slack_sign_step1_and_step2():
+    # x1 + x2 ≤ 3, x = (2, 2)
     cases = [(np.array([[1.0, 1.0]]), np.array([[1.0]]), np.eye(2),
-              np.array([3.0, 2.0, 2.0]))]            # x1 + x2 ≤ 3, x = (2, 2)
+              np.array([3.0, 2.0, 2.0]))]
     cases += [_slack_problem(s) for s in (11, 12)]
     for C, S, M, b in cases:
         n, k   = C.shape[1], S.shape[1]
@@ -311,7 +314,7 @@ def test_slack_sign_step1_and_step2():
         free   = CLSP().solve(C=C, S=S, M=M, b=b, final=False)
         c      = CLSP().solve(C=C, S=S, M=M, b=b, final=False, slack_sign=True)
         assert np.all(c.z[n:n + k] >= -TOL)
-        if np.any(free.z[n:n + k] < -1e-6):          # sign was binding
+        if np.any(free.z[n:n + k] < -1e-6):            # sign was binding
             assert c.fixed[n:n + k].any()
         for alpha in (0.0, 0.5, 1.0):
             c = CLSP().solve(C=C, S=S, M=M, b=b, alpha=alpha,
@@ -337,7 +340,7 @@ def test_step2_inconsistent_unbounded():
     b    = rng.standard_normal(6)
     A    = np.vstack([C, M])
     rmin = np.linalg.norm(b - A @ np.linalg.pinv(A) @ b)
-    assert rmin > 1e-3                               # truly inconsistent
+    assert rmin > 1e-3                                 # truly inconsistent
     for alpha in (0.0, 0.5, 1.0):
         c = CLSP().solve(C=C, M=M, b=b, alpha=alpha)
         r = np.linalg.norm(b - c.A @ c.z.ravel())
@@ -377,7 +380,7 @@ def test_step2_bounded_residual_and_bounds():
 def test_step2_ridge_is_projection():
     for kw, A, b, lb, ub in _bounded_cases():
         z_ls, _ = _bounded_ls(A, b, lb, ub)
-        w       = A @ z_ls                           # unique fitted vector
+        w       = A @ z_ls                             # unique fitted vector
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             c   = CLSP().solve(alpha=1.0, **kw)
@@ -412,7 +415,7 @@ def test_diagnostics_bounded_ap():
     assert {"p_one_left", "p_one_right", "p_two_sided"} <= set(t)
 
 # 10. Audit regressions (one test per counterexample)
-A_KKT = np.array([[1.0, -2.0], [0.0, 1.0]])          # x ≥ 0: x = [1, 0]
+A_KKT = np.array([[1.0, -2.0], [0.0, 1.0]])            # x ≥ 0: x = [1, 0]
 B_KKT = np.array([1.0, -1.0])
 
 def _warns(func):
@@ -437,20 +440,20 @@ def test_audit_fallback_warning_and_residual():
     assert not msg and c.status["final"] in {"optimal", "optimal_inaccurate"}
     assert c.status["rho"] == "bvls" and c.status["step1"] == "converged"
     assert c.status["eq_error"] <= c.status["tol_v"]
-    assert abs(c.residual - c.rho) < 1e-7            # no fallback
+    assert abs(c.residual - c.rho) < 1e-7              # no fallback
     c = CLSP().solve(C=A_KKT, b=B_KKT, final=False)
     assert c.rho is None and c.status["final"] == "skipped"
 
 def test_audit_b_replacement():
     c = CLSP().solve(C=np.eye(2), b=np.array([1.0, 2.0]), final=False,
                      rcond=0.5)
-    c.solve(b=np.array([3.0, 4.0]))                  # final, rcond kept
+    c.solve(b=np.array([3.0, 4.0]))                    # final, rcond kept
     assert _close(c.b, [3.0, 4.0], 0.0) and _close(c.x, [3.0, 4.0])
     assert c.final is False and c.rcond == 0.5 and c.rho is None
     try:
         c.solve(b=np.array([1.0, 2.0, 3.0]))
     except CLSPError:
-        assert _close(c.b, [3.0, 4.0], 0.0)          # b left unchanged
+        assert _close(c.b, [3.0, 4.0], 0.0)            # b left unchanged
         return
     raise AssertionError("no CLSPError for a non-conformable b")
 
@@ -460,11 +463,11 @@ def test_audit_ttest_cache_key():
     c.ttest(sample_size=20, seed=123)
     s1 = list(c.nrmse_ttest)
     c.ttest(sample_size=20, seed=123)
-    assert c.nrmse_ttest == s1                       # same key: cached
+    assert c.nrmse_ttest == s1                         # same key: cached
     c.ttest(sample_size=20, seed=999, simulate=True, distribution="uniform")
     assert c.nrmse_ttest != s1
     assert c.nrmse_ttest_key == (20, 999, "uniform", False, True)
-    c.solve()                                        # invalidated by solve
+    c.solve()                                          # invalidated by solve
     assert c.nrmse_ttest == [] and c.nrmse_ttest_key is None
 
 def test_audit_corr_reset_after_refit():
@@ -473,7 +476,7 @@ def test_audit_corr_reset_after_refit():
     assert abs(c.rmsa) < TOL
     c.solve(C=np.array([[1.0, 0.0], [1.0, 1.0]]), b=np.array([1.0, 2.0]),
             alpha=1.0)
-    assert c.rmsa is None and c.rmsa_i == []         # invalidated by solve
+    assert c.rmsa is None and c.rmsa_i == []           # invalidated by solve
     c.corr()
     assert abs(c.rmsa - np.sqrt(0.5)) < TOL
 
@@ -482,7 +485,7 @@ def test_audit_partial_bootstrap_model_residual():
                                        M=np.array([[1.0], [1.0]]),
                                        b=np.array([0.0, 1.0, 2.0]), r=3,
                                        final=False))
-    e_M  = np.array([1.0, 2.0]) - c.x.ravel()        # b_M - M·x
+    e_M  = np.array([1.0, 2.0]) - c.x.ravel()          # b_M - M·x
     assert abs(c.nrmse_partial - np.linalg.norm(e_M) / np.sqrt(2) /
                np.std([1.0, 2.0])) < TOL
     t, msg = _warns(lambda: c.ttest(sample_size=30, seed=123, partial=True))
@@ -517,14 +520,14 @@ def test_audit_Z_bounds_conflict():
             continue
         raise AssertionError(f"no CLSPError for bounds={bounds!r}")
     c = CLSP().solve(bounds=[(None, None), (-1.0, 1.0)], **kw)
-    assert _close(c.x, [1.0, 0.0])                   # Z-excluded = 0
+    assert _close(c.x, [1.0, 0.0])                     # Z-excluded = 0
 
 def test_audit_kkt_release_2x2():
     c, msg = _warns(lambda: CLSP().solve(C=A_KKT, b=B_KKT, bounds=(0, None),
                                          final=False))
     assert not msg
     assert _close(c.x, [1.0, 0.0]) and abs(c.residual - 1.0) < TOL
-    assert list(c.fixed) == [False, True]            # x[0] released
+    assert list(c.fixed) == [False, True]              # x[0] released
     assert c.fixed_at[0] == 0 and c.fixed_at[1] > 0
 
 def test_audit_bvls_random_100():
@@ -539,36 +542,37 @@ def test_audit_bvls_random_100():
         assert gap <= 1e-8, f"seed {seed}: residual gap {gap:.3e}"
 
 def test_audit_min_norm_anchor():
-    rng = np.random.default_rng(1)                   # audit follow-up case
+    rng = np.random.default_rng(1)                     # audit follow-up case
     A   = rng.normal(size=(2, 4))
     b   = rng.normal(size=2)
     c   = CLSP().solve(C=A, b=b, bounds=(0, None), alpha=1.0)
     _, opt = _bounded_ls(A, b, np.zeros(4), np.full(4, np.inf))
     assert abs(c.residual - opt) < 1e-7
     ref = _cvx_closest(np.zeros(4), A, A @ c.z.ravel(), np.zeros(4),
-                       np.full(4, np.inf))           # min ‖z‖², Az = w*
+                       np.full(4, np.inf))             # min ‖z‖², Az = w*
     assert _close(c.z, ref, 1e-6)
-    assert _close(c.zhat0, _min_norm(A, b))          # unbounded anchor
+    assert _close(c.zhat0, _min_norm(A, b))            # unbounded anchor
 
 def test_audit_alpha_inputs():
-    kw = dict(C=A_KKT, b=B_KKT, bounds=(0, None))    # zhat0 infeasible
-    c  = CLSP().solve(**kw)                          # None: α = 1 (Ridge)
+    kw = dict(C=A_KKT, b=B_KKT, bounds=(0, None))      # zhat0 infeasible
+    c  = CLSP().solve(**kw)                            # None: α = 1 (Ridge)
     assert c.alpha == 1.0 and c.status["solver"] == str(cp.OSQP)
     for alpha in ((0.0, 1.0), np.array([0.0, 1.0]), [0.0, 0.5, 1.0], [0.5]):
         try:
             CLSP().solve(alpha=alpha, **kw)
         except CLSPError as e:
-            assert "use cv_alpha()" in str(e)        # no NRMSE selection
+            assert "use cv_alpha()" in str(e)          # no NRMSE selection
             continue
         raise AssertionError(f"no CLSPError for alpha={alpha!r}")
-    for alpha in (np.nan, np.inf, "0.5", -0.1, 1.5, [0.0, np.nan], ("a",)):
+    for alpha in (np.nan, np.inf, "0.5", -0.1, 1.5, [0.0, np.nan], ("a",),
+                  True, False, np.bool_(True)):        # booleans: as rclsp
         try:
             CLSP().solve(alpha=alpha, **kw)
         except CLSPError:
             continue
         raise AssertionError(f"no CLSPError for alpha={alpha!r}")
-    c = CLSP().solve(alpha=1e-9, **kw)               # exact endpoints
-    assert c.status["solver"] == str(cp.CLARABEL)    # Elastic Net, not L1
+    c = CLSP().solve(alpha=1e-9, **kw)                 # exact endpoints
+    assert c.status["solver"] == str(cp.CLARABEL)      # Elastic Net, not L1
 
 # 11. One numerical-rank policy: A_k in Step 1, w*, Step 2 and the KKT check
 def test_rank_policy_unbounded_pairs():
@@ -577,7 +581,7 @@ def test_rank_policy_unbounded_pairs():
              (np.diag([1.0, 1e-9]), np.array([1.0, 2.0]), dict()),
              (_svd_matrix(rng, 4, 6, [1.0, 0.6, 1e-10]),
               rng.standard_normal(4), dict())]
-    for A, b, kw in cases:                           # identical results
+    for A, b, kw in cases:                             # identical results
         for final in (False, True):
             c = CLSP().solve(C=A, b=b, alpha=1.0, final=final, **kw)
             for bounds in ((None, None), [(None, None)] * A.shape[1]):
@@ -585,7 +589,7 @@ def test_rank_policy_unbounded_pairs():
                                  bounds=bounds, **kw)
                 assert np.array_equal(c.z, d.z) and c.rho == d.rho
                 assert c.residual == d.residual and c.status == d.status
-    for bounds in (None, (None, None)):              # audit cases
+    for bounds in (None, (None, None)):                # audit cases
         c = CLSP().solve(C=np.diag([1.0, 0.1]), b=np.array([1.0, 1.0]),
                          rcond=0.5, alpha=1.0, bounds=bounds)
         assert _close(c.x, [1.0, 0.0]) and abs(c.rho - 1.0) < TOL
@@ -593,7 +597,7 @@ def test_rank_policy_unbounded_pairs():
         c = CLSP().solve(C=np.diag([1.0, 1e-9]), b=np.array([1.0, 2.0]),
                          alpha=1.0, bounds=bounds)
         assert _close(c.x, [1.0, 0.0]) and abs(c.rho - 2.0) < TOL
-        assert abs(c.residual - 2.0) < TOL           # with the original A
+        assert abs(c.residual - 2.0) < TOL             # with the original A
         assert c.rank == 1 and _close(c.sv_discarded, [1e-9], 0.0)
     c = _ap()
     assert c.rank == 5 and c.sv_discarded.shape == (1,)
@@ -603,7 +607,7 @@ def test_rank_policy_bounded_kkt():
     c, msg = _warns(lambda: CLSP().solve(C=np.diag([1.0, 0.1]),
                                          b=np.array([1.0, 1.0]), rcond=0.5,
                                          bounds=(0, None), alpha=1.0))
-    A_k    = np.diag([1.0, 0.0])                     # σ = 0.1 discarded
+    A_k    = np.diag([1.0, 0.0])                       # σ = 0.1 discarded
     g      = A_k.T @ (A_k @ c.z.ravel() - c.b.ravel())
     assert not msg and _close(c.x, [1.0, 0.0]) and _close(g, 0.0)
     assert c.status["step1"] == "converged" and abs(c.rho - 1.0) < TOL
@@ -649,10 +653,10 @@ def test_bvls_benchmark_50():
 def test_bvls_iteration_limit_feasible():
     kw     = dict(C=A_KKT, b=B_KKT, bounds=(0, None), iteration_limit=1,
                   final=False)
-    c, msg = _warns(lambda: CLSP().solve(**kw))      # release needs pass 2
+    c, msg = _warns(lambda: CLSP().solve(**kw))        # release needs pass 2
     assert c.status["step1"] == "bvls fallback"
     assert any("scipy BVLS" in m for m in msg) and _close(c.x, [1.0, 0.0])
-    lsq    = clsp.solver.lsq_linear                  # fallback unavailable
+    lsq    = clsp.solver.lsq_linear                    # fallback unavailable
     clsp.solver.lsq_linear = lambda *a, **k: (_ for _ in ()).throw(
                              ValueError("disabled"))
     try:
@@ -670,7 +674,7 @@ def test_bvls_iteration_limit_feasible():
 def test_refit_r3_then_r1():
     C, M, b = np.array([[1.0]]), np.array([[1.0], [1.0]]), np.array([0., 1, 2])
     c       = CLSP().solve(C=C, M=M, b=b, r=3, final=False)
-    assert c.A.shape == (3, 3)                       # with Q
+    assert c.A.shape == (3, 3)                         # with Q
     c.solve(b=b, r=1)
     d       = CLSP().solve(C=C, M=M, b=b, r=1, final=False)
     assert c.A.shape == d.A.shape == (3, 1)
@@ -696,11 +700,11 @@ def test_refit_without_M_rows():
 
 def test_refit_diagnostics_use_base():
     C, M, b = _consistent_general(17)
-    b       = b + np.r_[0.0, 0.0, 0.3, -0.2, 0.1]    # inconsistent M rows
+    b       = b + np.r_[0.0, 0.0, 0.3, -0.2, 0.1]      # inconsistent M rows
     c       = CLSP().solve(C=C, M=M, b=b, r=3, final=False)
     d       = CLSP().solve(C=C[1:], M=M, b=b[1:], r=3, final=False)
     assert abs(c.corr()["rmsa_dnrmse"][0] - (d.nrmse - c.nrmse)) < TOL
-    c.ttest(sample_size=5, seed=1, simulate=True)    # refits with r = 3
+    c.ttest(sample_size=5, seed=1, simulate=True)      # refits with r = 3
     assert len(c.nrmse_ttest) == 5 and c.A.shape == (5, 10)
 
 # 14. cv_alpha()
@@ -728,35 +732,43 @@ def test_cv_alpha_uninformative():
         r, msg = _warns(lambda: c.cv_alpha(seed=1, refit=True))
         assert not r["informative"] and r["best"] == 1.0
         assert r["reason"].startswith(reason) and msg
-        assert np.all(np.isnan(r["cv_rmse_mean"]))   # no refits
+        assert np.all(np.isnan(r["cv_rmse_mean"]))     # no refits
         assert np.array_equal(c.z, z) and c.cv_alpha_result is r
     c = _cv_ap(0)
-    c.solve(bounds=(-100, 100))                      # inactive bounds
+    c.solve(bounds=(-100, 100))                        # inactive bounds
     r, _ = _warns(lambda: c.cv_alpha(alphas=(0, 1), folds=4, seed=1))
     assert not r["informative"] and r["best"] == 1.0
     assert r["reason"] == "all α give the same predictions"
-    for kw in (dict(alphas=[0.5, 2.0]), dict(alphas=[]), dict(folds=1)):
+    for kw in (dict(alphas=[0.5, 2.0]), dict(alphas=[]), dict(folds=1),
+               dict(alphas=np.array(0.5)),             # not a sequence
+               dict(alphas=[[0, 0.25], [0.5, 1]]),     # nested, was flattened
+               dict(alphas=np.array([[0, 1]])),        # 2D, as an R matrix
+               dict(alphas=[True, 0.5]),               # booleans, as in R
+               dict(alphas=[np.True_, 0.5])):
         try:
             c.cv_alpha(**kw)
         except CLSPError:
             continue
         raise AssertionError(f"no CLSPError for {kw!r}")
+    for a in ((np.float64(0), 1), [np.int64(0), 1], np.array([0.0, 1.0])):
+        r, _ = _warns(lambda: c.cv_alpha(alphas=a, folds=4, seed=1))
+        assert r["alpha"] == [0.0, 1.0]                # flat sequences
 
 def test_cv_alpha_informative():
     c, msg = _warns(lambda: _cv_ap(0))
     r      = c.cv_alpha(folds=4, seed=1)
     assert not msg and r["informative"] and r["alpha"] == [0, .25, .5, .75, 1]
-    assert np.ptp(r["cv_rmse_mean"]) > 1e-3          # α changes predictions
+    assert np.ptp(r["cv_rmse_mean"]) > 1e-3            # α changes predictions
     assert r["best"] == r["alpha"][int(np.argmin(r["cv_rmse_mean"]))]
-    assert c.cv_alpha(folds=4, seed=1) == r          # deterministic (seed)
+    assert c.cv_alpha(folds=4, seed=1) == r            # deterministic (seed)
     c.cv_alpha(folds=4, seed=1, refit=True)
     assert c.alpha == r["best"] and c.cv_alpha_result == r
-    c.solve()                                        # invalidated by solve
+    c.solve()                                          # invalidated by solve
     assert c.cv_alpha_result is None and c.alpha == 1.0
 
 # 14. Reduced free-column problems, KKT verification, Step 2 accuracy and
 #     failure reporting of the diagnostic refits
-A_RED = np.array([[1.0, 1e-8], [0.0, 0.0]])          # σ = 1e-8 after fixing
+A_RED = np.array([[1.0, 1e-8], [0.0, 0.0]])            # σ = 1e-8 after fixing
 B_RED = np.array([1.0, 0.0])
 
 def _inject(fail):
@@ -783,21 +795,21 @@ def test_bvls_reduced_columns_keep_A_k():
     assert not msg and c.status["step1"] == "converged"
     assert _close(c.x.ravel() / [1.0, 1e8], [0.0, 1.0])
     assert c.residual < TOL and c.status["kkt_error"] <= 1e-12
-    for eps in (1e-6, 1e-8, 1e-9):                   # default tolerance
+    for eps in (1e-6, 1e-8, 1e-9):                     # default tolerance
         c = CLSP().solve(C=np.array([[1.0, eps]]), b=np.array([1.0]),
                          bounds=[(0, 0), (0, None)], final=False)
         assert c.status["step1"] == "converged" and c.residual < TOL
         assert abs(c.x[1, 0] * eps - 1.0) < TOL
     c, msg = _warns(lambda: CLSP().solve(tolerance=1e-12, final=True, **kw))
-    assert c.rho < TOL and c.residual < TOL          # target: exact fit
+    assert c.rho < TOL and c.residual < TOL            # target: exact fit
     if c.status["final"].startswith("fallback"):
-        assert msg and _close(c.z, c.zhat, 0.0)      # explicit fallback
+        assert msg and _close(c.z, c.zhat, 0.0)        # explicit fallback
     else:
         assert c.status["final"] in {"optimal", "optimal_inaccurate"}
 
 def test_bvls_kkt_verification_fallback():
     kw     = dict(C=A_KKT, b=B_KKT, bounds=(0, None), final=False)
-    zeros  = lambda a, **k: np.zeros(a.shape[::-1])  # wrong reduced solves
+    zeros  = lambda a, **k: np.zeros(a.shape[::-1])    # wrong reduced solves
     c, msg = _patched(clsp.solver.la, "pinv", zeros,
                       lambda: _warns(lambda: CLSP().solve(**kw)))
     assert c.status["step1"] == "bvls fallback" and _close(c.x, [1.0, 0.0])
@@ -810,14 +822,14 @@ def test_bvls_kkt_verification_fallback():
     assert c.status["step1"].startswith("not converged: KKT error")
     assert any("last feasible" in m for m in msg)
     assert c.status["kkt_error"] > c.tolerance and np.all(c.x >= 0.0)
-    c = CLSP().solve(C=A_KKT, b=B_KKT, final=False)  # unbounded: recorded
+    c = CLSP().solve(C=A_KKT, b=B_KKT, final=False)    # unbounded: recorded
     assert c.status["kkt_error"] < TOL
 
 def test_step2_ridge_accuracy_and_retry():
     for kind, seed in (("under_nonnegative", 1021), ("under_nonnegative",
                        1027), ("under_box", 1100), ("under_box", 1180),
                        ("rank_deficient_box", 1129)):
-        A, b, lo, hi = _bvls_case(kind, seed)        # former gaps, fallbacks
+        A, b, lo, hi = _bvls_case(kind, seed)          # former gaps, fallbacks
         _, opt       = _bounded_ls(A, b, np.full(A.shape[1], lo),
                                    np.full(A.shape[1], hi))
         c, msg       = _warns(lambda: CLSP().solve(C=A, b=b, bounds=(lo, hi),
@@ -841,7 +853,7 @@ def test_step2_ridge_accuracy_and_retry():
     assert msg and c.status["final"].startswith("fallback")
     assert c.status["solver"] == "CLARABEL" and c.status["retry"]
     c, _   = _warns(lambda: CLSP().solve(solver="NOT_INSTALLED", **kw))
-    assert c.status["retry"] is None                 # user solver: no retry
+    assert c.status["retry"] is None                   # user solver: no retry
 
 def test_cv_alpha_failed_candidate():
     ref    = _cv_ap(0).cv_alpha(folds=4, seed=1)
@@ -857,11 +869,11 @@ def test_cv_alpha_failed_candidate():
                r["failures"])
     assert any("α = [0.0] invalid" in m for m in msg)
     assert np.isnan(r["cv_rmse_mean"][0]) and np.isnan(r["cv_rmse_sd"][0])
-    assert (r["cv_rmse_mean"][1:] ==                 # no contamination
+    assert (r["cv_rmse_mean"][1:] ==                   # no contamination
             ref["cv_rmse_mean"][1:])
     assert r["informative"] and r["best"] == ref["best"]
-    ecos   = _inject(lambda p, s: s == cp.ECOS)      # retried with CLARABEL
-    r, msg = _patched(cp.Problem, "solve", ecos,
+    osqp   = _inject(lambda p, s: s == cp.OSQP)        # retried with CLARABEL
+    r, msg = _patched(cp.Problem, "solve", osqp,
                       lambda: _warns(lambda: _cv_ap(0).cv_alpha(folds=4,
                                                                 seed=1)))
     assert all(r["valid"]) and not r["failures"] and not msg
@@ -881,8 +893,9 @@ def test_cv_alpha_failed_candidate():
 
 def test_corr_ttest_failure_summary():
     C, M, b = _consistent_general(19, k=3, l=4, n=5)
-    c       = CLSP().solve(C=C, M=M, b=b,            # zhat0 infeasible:
-                           bounds=(-0.25, 0.25))     # Step 2 is solved
+    # zhat0 infeasible: Step 2 is solved
+    c       = CLSP().solve(C=C, M=M, b=b,
+                           bounds=(-0.25, 0.25))
     _, msg  = _warns(lambda: (c.corr(), c.ttest(sample_size=5, seed=1,
                                                 simulate=True)))
     assert not msg and c.rmsa_failures == 0 and c.nrmse_ttest_failures == 0
@@ -898,7 +911,7 @@ def test_corr_ttest_failure_summary():
     assert len(m) == 1 and m[0].startswith("ttest(): 5 of 5 refits failed")
     assert t["failures"] == 5 and c.nrmse_ttest_failures == 5
     assert c.ttest(sample_size=5, seed=1, simulate=True)["failures"] == 5
-    t       = c.ttest(sample_size=5, seed=1)         # bootstrap
+    t       = c.ttest(sample_size=5, seed=1)           # bootstrap
     assert t["failures"] == 0
     c.solve()
     assert c.rmsa_failures == 0 and c.nrmse_ttest_failures == 0
@@ -906,18 +919,20 @@ def test_corr_ttest_failure_summary():
 # 15. Column scaling, retry notes and the cv_alpha() solver log
 def test_scale_reduced_columns():
     kw     = dict(C=A_RED, b=B_RED, bounds=[(0, 0), (0, None)])
-    c, msg = _warns(lambda: CLSP().solve(**kw))      # σ = 1e-8: fallback
-    assert msg and c.status["final"].startswith("fallback")
+    # σ = 1e-8: Step 2 in v = u / s_u (5.0.0)
+    c, msg = _warns(lambda: CLSP().solve(**kw))
     assert c.status["scale"] is False and not c.scale
+    if not c.status["final"].startswith("fallback"):
+        assert _close(c.x.ravel() / [1.0, 1e8], [0.0, 1.0])
     c, msg = _warns(lambda: CLSP().solve(scale=True, **kw))
     assert not msg and c.status["final"] in {"optimal", "optimal_inaccurate"}
     assert c.status["scale"] is True and c.rank == 1
     assert _close(c.x.ravel() / [1.0, 1e8], [0.0, 1.0])
     assert c.residual < TOL and c.rho < TOL
-    c.solve(b=B_RED)                                 # stored setting
+    c.solve(b=B_RED)                                   # stored setting
     assert c.scale and c.status["scale"]
     c, msg = _warns(lambda: c.solve(scale=False))
-    assert msg and c.status["scale"] is False
+    assert c.status["scale"] is False
     rng = np.random.default_rng(10)
     U   = np.linalg.qr(rng.standard_normal((9, 6)))[0]
     try:
@@ -933,10 +948,10 @@ def test_scale_bounded_ap():
         x      = c1.z[:A.shape[1], 0]
         assert not m1 and abs(c1.residual - c0.residual) <= 1e-8
         assert np.all(x >= lb) and np.all(x <= ub)
-        assert c1.kappaA == c0.kappaA                # original A
+        assert c1.kappaA == c0.kappaA                  # original A
     c0 = CLSP().solve(problem="ap", m=3, p=3, b=B_AP, bounds=(0, None))
     c1 = CLSP().solve(problem="ap", m=3, p=3, b=B_AP, bounds=(0, None),
-                      scale=True)                    # equal column norms
+                      scale=True)                      # equal column norms
     assert _close(c1.x, c0.x, 1e-7) and np.all(c1.x >= 0.0)
     assert _close(c1.zhat0, c0.zhat0) and c1.rank == c0.rank
 
@@ -957,8 +972,9 @@ def test_step2_retry_note():
         CLSP().solve(**kw).summary(display=True)
     assert "Step 2 retry" not in out.getvalue()
     solve  = cp.Problem.solve
-    def inaccurate(self, *args, **kwargs):           # OSQP inaccurate,
-        if kwargs.get("solver") == cp.CLARABEL:      # CLARABEL fails
+    # OSQP inaccurate, CLARABEL fails
+    def inaccurate(self, *args, **kwargs):
+        if kwargs.get("solver") == cp.CLARABEL:
             raise cp.SolverError("injected failure")
         out          = solve(self, *args, **kwargs)
         self._status = cp.OPTIMAL_INACCURATE
@@ -976,29 +992,30 @@ def test_cv_alpha_fits_log():
     assert len(fits) == len(ref["alpha"]) * 4
     assert [(v["alpha"], v["fold"]) for v in fits] == [
            (a, f) for f in range(4) for a in ref["alpha"]]
-    assert all(v["solver"] in {"ECOS", "OSQP", "CLARABEL"} and v["valid"]
+    assert all(v["solver"] in {"OSQP", "CLARABEL"} and v["valid"]
                for v in fits)
-    assert {v["solver"] for v in fits if v["alpha"] == 0} == {"ECOS"}
-    ecos   = _inject(lambda p, s: s == cp.ECOS)      # rescued by CLARABEL
-    r, msg = _patched(cp.Problem, "solve", ecos,
+    assert {v["solver"] for v in fits if v["alpha"] == 0} == {"CLARABEL"}
+    assert {v["solver"] for v in fits if v["alpha"] == 1} == {"OSQP"}
+    osqp   = _inject(lambda p, s: s == cp.OSQP)        # rescued by CLARABEL
+    r, msg = _patched(cp.Problem, "solve", osqp,
                       lambda: _warns(lambda: _cv_ap(0).cv_alpha(folds=4,
                                                                 seed=1)))
     assert not msg and all(r["valid"]) and len(r["fits"]) == len(fits)
     for v, w in zip(r["fits"], fits):
-        if v["alpha"] == 0:
+        if v["alpha"] == 1:
             assert v["solver"] == "CLARABEL" and v["valid"]
-            assert v["retry"].startswith("ECOS: final: fallback")
+            assert v["retry"].startswith("OSQP: ")     # retried in Step 2
         else:
             assert v == w
     c      = _cv_ap(0)
     assert c.cv_alpha(folds=4, seed=1)["fits"] == fits
     c.solve(final=False)
     r, msg = _warns(lambda: c.cv_alpha(folds=4, seed=1))
-    assert msg and r["fits"] == []                   # no refits
+    assert msg and r["fits"] == []                     # no refits
 
 # 16. Constant b in the refinement, non-finite inputs and CVXPY's
 #     inaccuracy warning
-INACCURATE = "Solution may be inaccurate"            # CVXPY UserWarning
+INACCURATE = "Solution may be inaccurate"              # CVXPY UserWarning
 
 def _warns_all(func):
     """Result of func() and (category, message) of all warnings issued."""
@@ -1013,15 +1030,15 @@ def _osqp_inaccurate(func):
     invert = OSQP.invert
     def patched(self, solution, inverse_data):
         out        = invert(self, solution, inverse_data)
-        out.status = cp.OPTIMAL_INACCURATE           # CVXPY warns
+        out.status = cp.OPTIMAL_INACCURATE             # CVXPY warns
         return out
     return _patched(OSQP, "invert", patched, func)
 
 def test_refinement_constant_b():
     kw     = dict(C=np.ones((1, 2)), M=np.eye(2),
-                  b=np.ones(3))                      # sd(b) = 0
+                  b=np.ones(3))                        # sd(b) = 0
     c, msg = _warns(lambda: CLSP().solve(r=5, **kw))
-    assert not msg, msg                              # no numpy warnings
+    assert not msg, msg                                # no numpy warnings
     assert c.r == 2 and c.r_max == 5 and np.isinf(c.nrmse)
     assert np.isnan(c.r2_partial) and np.all(np.isfinite(c.x))
     assert c.status["final"] in {"optimal", "optimal_inaccurate"}
@@ -1030,7 +1047,7 @@ def test_refinement_constant_b():
     c, msg = _warns(lambda: CLSP().solve(r=5, C=np.ones((1, 2)),
                                          M=np.eye(2),
                                          b=np.array([1.0, 1.0, 2.0])))
-    assert not msg and c.r == 3                      # sd > 0
+    assert not msg and c.r == 3                        # sd > 0
     assert np.isfinite(c.nrmse)
 
 def test_nonfinite_inputs_raise():
@@ -1050,7 +1067,7 @@ def test_nonfinite_inputs_raise():
         raise AssertionError(f"no CLSPError for {sorted(kw)}")
     c       = CLSP().solve(**base)
     try:
-        c.solve(b=np.array([1.0, np.inf, 1.0, 1.0])) # stored A, new b
+        c.solve(b=np.array([1.0, np.inf, 1.0, 1.0]))   # stored A, new b
     except CLSPError as e:
         assert "must be finite" in str(e), str(e)
         return
@@ -1058,13 +1075,13 @@ def test_nonfinite_inputs_raise():
 
 def test_step2_inaccurate_no_user_warning():
     kw     = dict(C=A_KKT, b=B_KKT, bounds=(0, None), alpha=1.0)
-    x      = cp.Variable(2)                          # the patch warns
+    x      = cp.Variable(2)                            # the patch warns
     _, msg = _osqp_inaccurate(lambda: _warns_all(lambda: cp.Problem(
                               cp.Minimize(cp.sum_squares(x - 1)),
                               [x >= 0]).solve(solver=cp.OSQP)))
     assert any(k is UserWarning and INACCURATE in m for k, m in msg)
     c, msg = _osqp_inaccurate(lambda: _warns_all(lambda: CLSP().solve(**kw)))
-    assert not msg, msg                              # retried: CLARABEL
+    assert not msg, msg                                # retried: CLARABEL
     assert c.status["final"] == "optimal" and c.status["solver"] == "CLARABEL"
     assert c.status["retry"] == "OSQP: status optimal_inaccurate"
     assert _close(c.x, [1.0, 0.0], 1e-7)
@@ -1072,21 +1089,21 @@ def test_step2_inaccurate_no_user_warning():
                       _inject(lambda p, s: s == cp.CLARABEL),
                       lambda: _osqp_inaccurate(
                       lambda: _warns_all(lambda: CLSP().solve(**kw))))
-    assert not msg, msg                              # kept: verified OSQP
+    assert not msg, msg                                # kept: verified OSQP
     assert c.status["final"] == "optimal_inaccurate"
     assert c.status["solver"] == "OSQP" and _close(c.x, [1.0, 0.0], 1e-7)
     c, msg = _patched(cp.Problem, "solve", _inject(lambda p, s: True),
                       lambda: _warns_all(lambda: CLSP().solve(**kw)))
-    assert [k for k, _ in msg] == [RuntimeWarning]   # genuine fallback
+    assert [k for k, _ in msg] == [RuntimeWarning]     # genuine fallback
     assert c.status["final"].startswith("fallback")
 
 # 17. Step 2 anchor shortcut: a feasible zhat0 is returned without a solver
-ANCHOR = "none (anchor feasible)"                    # status["solver"]
+ANCHOR = "none (anchor feasible)"                      # status["solver"]
 
 def test_step2_anchor_feasible_exact():
     kw     = dict(C=np.array([[1.0, 2.0]]), b=np.array([5.0]),
-                  bounds=[(0, 1), (0, None)])        # zhat0 = (1, 2)
-    fail   = _inject(lambda p, s: True)              # no solver is called
+                  bounds=[(0, 1), (0, None)])          # zhat0 = (1, 2)
+    fail   = _inject(lambda p, s: True)                # no solver is called
     for alpha in (0.0, 0.5, 1.0):
         c, msg = _patched(cp.Problem, "solve", fail,
                           lambda: _warns(lambda: CLSP().solve(alpha=alpha,
@@ -1094,7 +1111,7 @@ def test_step2_anchor_feasible_exact():
         assert not msg and _close(c.x, [1.0, 2.0], 1e-9), f"alpha = {alpha}"
         assert c.status["final"] == "optimal" and c.status["retry"] is None
         assert c.status["solver"] == ANCHOR and c.status["eq_error"] < TOL
-    C, M, b = _consistent_general(13)                # unbounded: exact no-op
+    C, M, b = _consistent_general(13)                  # unbounded: exact no-op
     rng     = np.random.default_rng(14)
     for kw in (dict(C=C, M=M, b=b), dict(C=rng.standard_normal((2, 4)),
                M=rng.standard_normal((4, 4)), b=rng.standard_normal(6))):
@@ -1103,20 +1120,20 @@ def test_step2_anchor_feasible_exact():
             assert np.array_equal(c.z, c.zhat) and c.status["solver"] == ANCHOR
     c       = CLSP().solve(C=np.array([[1.0, 2.0]]), b=np.array([3.0]),
                            bounds=(0, None),
-                           scale=True)               # zhat0 in u
+                           scale=True)                 # zhat0 in u
     assert np.array_equal(c.z, c.zhat0) and c.status["solver"] == ANCHOR
 
 def test_step2_anchor_infeasible_reference():
     C, b   = np.array([[1.0, 2.0]]), np.array([5.0])
     kw     = dict(C=C, b=b, bounds=[(0, 0.5), (0, None)], alpha=1.0)
-    lb, ub = np.zeros(2), np.array([0.5, np.inf])    # z* = (0.5, 2.25)
+    lb, ub = np.zeros(2), np.array([0.5, np.inf])      # z* = (0.5, 2.25)
     ref    = _cvx_closest(np.array([1.0, 2.0]), C, b, lb, ub, l2=True)
     assert _close(ref, [0.5, 2.25], 1e-7)
-    c, msg = _warns(lambda: CLSP().solve(**kw))      # OSQP
+    c, msg = _warns(lambda: CLSP().solve(**kw))        # OSQP
     assert not msg and c.status["solver"] == "OSQP"
     assert _close(c.x, ref, 1e-7)
     c, msg = _osqp_inaccurate(lambda: _warns(lambda: CLSP().solve(**kw)))
-    assert not msg                                   # retry
+    assert not msg                                     # retry
     assert c.status["solver"] == "CLARABEL"
     assert c.status["retry"] == "OSQP: status optimal_inaccurate"
     assert _close(c.x, ref, 1e-7)
@@ -1138,7 +1155,7 @@ def _exact_projection(A, w, z0, lb, ub):
     U       = U[:, s > 1e-12 * s[0]]
     best    = (np.inf, None)
     states  = [[0] + [1] * int(lo > -np.inf) + [2] * int(hi < np.inf)
-               for lo, hi in zip(lb, ub)]            # free, at lb, at ub
+               for lo, hi in zip(lb, ub)]              # free, at lb, at ub
     for st in map(np.array, itertools.product(*states)):
         F    = st == 0
         z    = np.where(st == 1, lb, np.where(st == 2, ub, 0.0))
@@ -1155,13 +1172,14 @@ def _exact_projection(A, w, z0, lb, ub):
 def test_step2_polish_exact():
     kw     = dict(C=np.array([[1.0, 2.0]]), b=np.array([5.0]),
                   bounds=[(0, 0.5), (0, None)], alpha=1.0)
-    for s in ({}, {"solver": "CLARABEL"}):           # z* = (0.5, 2.25)
+    for s in ({}, {"solver": "CLARABEL"}):             # z* = (0.5, 2.25)
         c, msg = _warns(lambda: CLSP().solve(**kw, **s))
         assert not msg and c.status["polish"] is True
         assert _close(c.x, [0.5, 2.25], 1e-13) and c.status["eq_error"] < 1e-13
+    # x2 free, near its bound
     c      = CLSP().solve(C=np.ones((1, 3)), b=np.array([3.0]),
                           bounds=[(None, 0.5), (None, 1.25 + 1e-6),
-                                  (None, None)])     # x2 free, near its bound
+                                  (None, None)])
     assert c.status["polish"] is True
     assert _close(c.x, [0.5, 1.25, 1.25], 1e-13)
     for kind in ("over_box", "under_nonnegative", "under_box",
@@ -1176,7 +1194,7 @@ def test_step2_polish_exact():
             err          = np.max(np.abs(c.z.ravel() - ref))
             assert c.status["polish"] is (c.status["solver"] != ANCHOR)
             assert err <= 1e-12, f"{kind}, seed {seed}: {err:.3e}"
-    c      = CLSP().solve(**kw | {"alpha": 0.5})     # not applied
+    c      = CLSP().solve(**kw | {"alpha": 0.5})       # not applied
     assert c.status["polish"] is False
     c      = CLSP().solve(**kw | {"bounds": [(0, 1), (0, None)]})
     assert c.status["solver"] == ANCHOR and c.status["polish"] is False
@@ -1185,17 +1203,18 @@ def test_step2_polish_exact():
 
 def test_step2_polish_rejected():
     solve  = cp.Problem.solve
-    def wrong(self, *args, **kwargs):                # verified, not optimal
+    def wrong(self, *args, **kwargs):                  # verified, not optimal
         out                       = solve(self, *args, **kwargs)
-        self.variables()[0].value = np.array([0.0, 2.5])
+        # v = u/s_u, s_u = ‖zhat‖∞ = 2.5
+        self.variables()[0].value = np.array([0.0, 2.5]) / 2.5
         return out
     kw     = dict(C=np.array([[1.0, 2.0]]), b=np.array([5.0]),
                   bounds=[(0, 0.5), (0, None)], alpha=1.0)
     c, msg = _patched(cp.Problem, "solve", wrong,
                       lambda: _warns(lambda: CLSP().solve(**kw)))
     assert not msg and c.status["final"] == "optimal"
-    assert c.status["polish"] is False               # KKT signs fail
-    assert _close(c.x, [0.0, 2.5], 0.0)              # solver result kept
+    assert c.status["polish"] is False                 # KKT signs fail
+    assert _close(c.x, [0.0, 2.5], 0.0)                # solver result kept
 
 def test_ttest_constant_b():
     c      = CLSP().solve(C=np.ones((1, 2)), M=np.eye(2), b=np.ones(3))
@@ -1203,7 +1222,7 @@ def test_ttest_constant_b():
                {"simulate": True, "partial": True}):
         t, w = _warns_all(lambda: c.ttest(sample_size=5, seed=1, **kw))
         assert len(w) == 1 and w[0][0] is RuntimeWarning, f"{kw}: {w}"
-        assert "not finite" in w[0][1]               # no numpy warnings
+        assert "not finite" in w[0][1]                 # no numpy warnings
         assert all(np.isnan(t[k]) for k in ("p_one_left", "p_one_right",
                                             "p_two_sided")), f"{kw}"
         assert np.isinf(t["nrmse"])
@@ -1220,8 +1239,8 @@ def test_step2_clipped_anchor_verified():
             s    = c.status
             assert s["solver"] != ANCHOR, f"{c0}, {alpha}"
             assert s["eq_error"] <= s["tol_v"] and c.residual <= s["tol_v"]
-            assert (s["final"] == "optimal") != bool(w), f"{s}, {w}"
-            assert _close(c.x, [0.0, 1.0], 2e-4)     # zhat = (0, 1)
+            assert s["final"].startswith("fallback") == bool(w), f"{s}, {w}"
+            assert _close(c.x, [0.0, 1.0], 2e-4)       # zhat = (0, 1)
 
 def test_zero_diagonal_rows_kept():
     # x11 = 3 (M) and x11 = 0 (zero diagonal) are both least-squares rows
@@ -1229,12 +1248,759 @@ def test_zero_diagonal_rows_kept():
     c = CLSP().solve(problem="ap", b=b, M=np.eye(4)[[0]], m=2, p=2,
                      zero_diagonal=True)
     assert c.A.shape[0] == 4 + 1 + 2
-    assert _close(c.x, [[1.2, 1.1], [1.1, 0.6]], 1e-9)  # ‖r‖² = 5.4
+    # ‖r‖² = 5.4
+    assert _close(c.x, [[1.2, 1.1], [1.1, 0.6]], 1e-9)
     c = CLSP().solve(problem="ap", b=np.r_[b, 1.0], M=np.eye(4)[[0, 0]],
-                     m=2, p=2)                       # repeated rows kept
+                     m=2, p=2)                         # repeated rows kept
     d = CLSP().solve(problem="ap", b=np.r_[b[:4], 2.0 * np.sqrt(2)],
                      M=np.sqrt(2) * np.eye(4)[[0]], m=2, p=2)
     assert c.A.shape[0] == 6 and _close(c.x, d.x, 1e-9)
+
+def test_dimensions_whole_numbers():
+    # m, p, i and j must be positive whole numbers (as in rclsp 3.0.0)
+    for kw in (dict(m=2.9), dict(p=2.5), dict(i=1.9), dict(j=0),
+               dict(m=-2), dict(m=np.nan), dict(p=np.inf), dict(m=True),
+               dict(m="2"), dict(m=[2])):
+        try:
+            CLSP().solve(**({"problem": "ap", "b": np.full(4, 2.0),
+                             "m": 2, "p": 2} | kw))
+        except CLSPError as e:
+            assert "must be a positive whole number" in str(e), f"{kw}"
+        else:
+            raise AssertionError(f"no CLSPError for {kw}")
+    for m, p in ((2, 2), (np.int64(2), 2.0)):          # whole floats accepted
+        c = CLSP().solve(problem="ap", b=np.full(4, 2.0), m=m, p=p)
+        assert c.x.shape == (2, 2) and isinstance(c.spec["p"], int)
+
+def test_unit_rescaling():
+    # rescaling C and b by a common factor leaves the problem unchanged:
+    # the bounded estimate must not stop at a bound because the gradient
+    # is small in absolute terms (min_{0 ≤ x ≤ 2} (1e-4·x - 1e-4)²: x = 1)
+    for s in (1e-2, 1e-4, 1e-6, 1e-8):
+        c = CLSP().solve(C=np.array([[s]]), b=np.array([s]), bounds=(0, 2))
+        assert _close(c.x, [[1.0]], 1e-9), f"s = {s}: x = {c.x.ravel()}"
+        assert c.status["step1"] == "converged"
+    rng = np.random.default_rng(7)
+    for k in range(3):                                 # unique: BVLS reference
+        C   = rng.normal(size=(8, 4))
+        b   = C @ rng.normal(size=4) + 0.1 * rng.normal(size=8)
+        ref = lsq_linear(C, b, bounds=(0, 1), method="bvls", tol=1e-14).x
+        for s, a in itertools.product((1e-4, 1e-6), (0.0, 0.5, 1.0)):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", RuntimeWarning)
+                c = CLSP().solve(C=s * C, b=s * b, bounds=(0, 1), alpha=a)
+            assert _close(c.zhat, ref.reshape(-1, 1), 1e-6), f"{k} {s} {a}"
+            assert _close(c.x,    ref.reshape(-1, 1), 1e-6), f"{k} {s} {a}"
+    rng = np.random.default_rng(11)
+    for k in range(3):                                 # non-unique: Step 2
+        C   = rng.normal(size=(4, 7))
+        b   = C @ rng.normal(size=7) + 0.2 * rng.normal(size=4)
+        for a in (0.0, 0.5, 1.0):
+            ref = CLSP().solve(C=C, b=b, bounds=(-0.5, 0.5), alpha=a).x
+            for s in (1e-4, 1e-6):
+                c = CLSP().solve(C=s * C, b=s * b, bounds=(-0.5, 0.5),
+                                 alpha=a)
+                assert _close(c.x, ref, 1e-5), f"{k} {a} {s}"
+
+def test_unit_rescaling_zero_rhs():
+    # homogeneous system with b = 0: min (s·(x1 - x2))², 1 ≤ x1 ≤ 2,
+    # 0 ≤ x2 ≤ 2 has the Step 2 solution (1, 1) for every α and s ≠ 0
+    # (Step 2 returned (1, 0) as 'optimal' for small s)
+    for s, a in itertools.product((1.0, 1e-4, 1e-8, 1e-10, 1e-12, 1e-14),
+                                  (0.0, 0.5, 1.0)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            c = CLSP().solve(C=np.array([[s, -s]]), b=np.array([0.0]),
+                             bounds=[(1, 2), (0, 2)], alpha=a)
+        assert _close(c.zhat, [[1.0], [1.0]], 1e-6), f"{s} {a}"
+        assert _close(c.x,    [[1.0], [1.0]], 1e-6), f"{s} {a}"
+
+def test_rcond_tolerance_validation():
+    # a NaN cutoff discarded every singular value (x = 0, 'optimal')
+    for v in (np.nan, np.inf, -1e-3, 1.0, 2.0, "1e-4", [1e-4]):
+        try:
+            CLSP().solve(C=np.eye(2), b=np.array([1.0, 2.0]), rcond=v)
+        except CLSPError as e:
+            assert "rcond must be" in str(e), f"{v!r}"
+        else:
+            raise AssertionError(f"no CLSPError for rcond={v!r}")
+    for v in (np.nan, np.inf, 0.0, -1e-8, True, "1e-8"):
+        try:
+            CLSP().solve(C=np.eye(2), b=np.array([1.0, 2.0]), tolerance=v)
+        except CLSPError as e:
+            assert "tolerance must be" in str(e), f"{v!r}"
+        else:
+            raise AssertionError(f"no CLSPError for tolerance={v!r}")
+    for v in (True, False, np.False_, 0.0, 1e-4):
+        c = CLSP().solve(C=np.eye(2), b=np.array([1.0, 2.0]), rcond=v)
+        assert _close(c.x, [[1.0], [2.0]], 1e-9), f"{v!r}"
+    # a Fraction
+    c = CLSP().solve(C=np.eye(2), b=np.array([1.0, 2.0]),
+                     tolerance=Fraction(1, 10 ** 12),  # tolerance gave
+                     rcond=Fraction(1, 10 ** 6))       # a TypeError
+    assert type(c.tolerance) is float and type(c.rcond) is float
+    assert _close(c.x, [[1.0], [2.0]], 1e-9)
+
+def _rescaled_cases():
+    rng   = np.random.default_rng(3)
+    cases = []
+    for k in range(4):
+        p = 2 + k % 3
+        cases.append((rng.normal(size=(2, p)), np.array([[1.0], [0.0]]),
+                      rng.normal(size=(4, p)), 2 * rng.normal(size=6)))
+    return cases
+
+def test_unit_rescaling_signed_slacks():
+    # a common factor s on C, S, M and b leaves x unchanged: the bound
+    # tolerances of Step 1 and Step 2, the Step 2 variables and the
+    # residual-sign cutoff of r > 1 follow the scale of the problem (with
+    # absolute floors, x changed by up to 0.95 at s = 1e-9 and Step 1 did
+    # not converge with scale=True); r > 1 is unit-invariant with
+    # scale=True only, since Q = diag(-sign(e)) has unit entries
+    for k, (C, S, M, b) in enumerate(_rescaled_cases()):
+        for r, sc in ((1, False), (1, True), (2, True)):
+            for alpha in (0.0, 1.0):
+                kw  = dict(problem="cmls", r=r, scale=sc, alpha=alpha,
+                           slack_sign=True, bounds=(0, None))
+                ref = _warns(lambda: CLSP().solve(C=C, S=S, M=M, b=b,
+                                                  **kw))[0]
+                for s in (1e-12, 1e-6, 1e4):
+                    c, msg = _warns(lambda: CLSP().solve(
+                                        C=s * C, S=s * S, M=s * M, b=s * b,
+                                        **kw))
+                    tag = f"case {k}, r={r}, scale={sc}, α={alpha}, s={s}"
+                    assert not msg, f"{tag}: {msg}"
+                    assert c.status["step1"] == "converged", tag
+                    assert _close(c.x, ref.x,
+                                  1e-6 * max(1.0, np.max(np.abs(ref.x)))), tag
+
+def test_input_types_and_errors():
+    # lists and tuples are accepted as arrays; malformed inputs raise a
+    # CLSPError instead of an AttributeError, ValueError or TypeError
+    ref = CLSP().solve(C=np.eye(2), b=np.array([1.0, 2.0]))
+    for C, b in (([[1, 0], [0, 1]], [1, 2]), (np.eye(2), (1.0, 2.0)),
+                 (np.eye(2), np.array([[1.0], [2.0]]))):
+        assert _close(CLSP().solve(C=C, b=b).x, ref.x, 1e-12)
+    # 1 × 1
+    assert _close(CLSP().solve(C=2.0, b=1.0).x, [[0.5]], 1e-12)
+    bad = [(dict(C="ab", b=[1, 2]),                 "C must be a numeric"),
+           (dict(C=[1.0, 2.0], b=[1.0]),            "C must be a 2-D array"),
+           (dict(C=np.eye(2), S=[1.0, 0.0], b=[1, 2]),
+                                                    "S must be a 2-D array"),
+           (dict(C=[[1, 2], [3]], b=[1, 2]),        "C must be a numeric"),
+           (dict(C=np.ones((2, 2, 2)), b=[1, 2]),   "C must have at most 2"),
+           (dict(C=np.eye(2), b="xy"),              "b must be a numeric"),
+           (dict(C=np.eye(2), b=np.ones((2, 2))),   "b must have at most 1"),
+           (dict(C=np.eye(2), b=[1, 2], r="a"),     "refinement iterations"),
+           (dict(C=np.eye(2), b=[1, 2], r=1.5),     "refinement iterations"),
+           (dict(C=np.eye(2), b=[1, 2], Z="a"),     "Z must be a numeric"),
+           (dict(C=np.eye(2), b=[1, 2], iteration_limit=0),
+                                                    "iteration_limit must"),
+           (dict(C=np.eye(2), b=[1, 2], iteration_limit="a"),
+                                                    "iteration_limit must")]
+    for kw, text in bad:
+        try:
+            CLSP().solve(**kw)
+        except CLSPError as e:
+            assert text in str(e), f"{kw}: {e}"
+        else:
+            raise AssertionError(f"no CLSPError for {kw}")
+    for f, text in ((lambda: CLSP().corr(),  "corr() requires a fitted"),
+                    (lambda: CLSP().ttest(), "ttest() requires a fitted")):
+        try:
+            f()
+        except CLSPError as e:
+            assert text in str(e), str(e)
+        else:
+            raise AssertionError(f"no CLSPError: {text}")
+
+A_LOOSE = np.array([[3.0, 2.0, 2.0, -2.0], [-3.0, 3.0, -3.0, 2.0]])
+B_LOOSE = np.array([2.0, -1.0])
+
+def _step2_reference(A, b, u0, lo, hi, alpha):
+    """Optimal objective of the Step 2 program, solved directly (for a
+    consistent system of full row rank, w* = b)."""
+    z = cp.Variable(A.shape[1])
+    d = z - u0
+    p = cp.Problem(cp.Minimize((1 - alpha) * cp.norm1(d) +
+                               alpha * cp.sum_squares(d)),
+                   [A @ z == b, z >= lo, z <= hi])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        p.solve(solver=cp.CLARABEL)
+    return p.value
+
+def test_step2_loose_bounds_optimal():
+    # a loose bound (1e12) entered the scale s_u of the Step 2 variables:
+    # the solution (of order 0.4) became 1e-13 in v = u / s_u, and an
+    # objective of 1403.8 instead of 0.1762 was returned as 'optimal'
+    for hi in (1e12, 2.0):
+        for alpha in (0.0, 0.5, 1.0):
+            c, msg = _warns(lambda: CLSP().solve(C=A_LOOSE, b=B_LOOSE,
+                                                 bounds=(0, hi), alpha=alpha))
+            d   = c.x.ravel() - c.zhat0.ravel()
+            obj = (1 - alpha) * np.abs(d).sum() + alpha * (d ** 2).sum()
+            ref = _step2_reference(A_LOOSE, B_LOOSE, c.zhat0.ravel(), 0.0,
+                                   2.0, alpha)         # x < 0.4: hi inactive
+            tag = f"hi={hi:g}, α={alpha}: {obj} vs {ref}"
+            assert (not msg and
+                    not c.status["final"].startswith("fallback")), tag
+            assert abs(obj - ref) <= 1e-5 * max(1.0, ref), tag
+            assert np.min(c.x) >= 0.0
+            # within tol_v of A z = b: the rows passed to the solver are
+            # divided by f = ‖b‖₂ = 2.24 (Lasso: 1.1e-9, before 9.4e-10)
+            assert _close(A_LOOSE @ c.x, B_LOOSE, 1e-5 if hi > 2 else 5e-9)
+
+def test_step2_objective_not_worse_than_zhat():
+    # zhat is feasible for the Step 2 program, so a solver result with a
+    # larger objective is rejected (retry, then fallback with a warning)
+    solve = cp.Problem.solve
+    def worse(self, *args, **kwargs):                  # feasible, not minimal
+        out                       = solve(self, *args, **kwargs)
+        self.variables()[0].value = np.array([0.5, 0.0, 0.5]) / 0.5
+        return out                                     # s_u = ‖zhat‖∞ = 0.5
+    kw     = dict(C=np.ones((1, 3)), b=np.array([1.0]),
+                  bounds=[(0, None), (0, None), (0.5, None)], alpha=1.0)
+    c, msg = _patched(cp.Problem, "solve", worse,
+                      lambda: _warns(lambda: CLSP().solve(**kw)))
+    assert c.status["final"].startswith("fallback: objective"), c.status
+    assert any("exceeds that of zhat" in m for m in msg), msg
+    assert _close(c.x, [0.25, 0.25, 0.5], 1e-8)        # zhat
+    c = CLSP().solve(**kw)                             # unpatched: optimal
+    assert c.status["final"] == "optimal" and _close(c.x, [0.25, 0.25, 0.5],
+                                                    1e-6)
+
+def test_bvls_short_column():
+    # C = [1, -1e-9], b = -1, 0 <= x <= 1e12: the raw gradient of x2 at
+    # (0, 0) is only 1e-9 (below tol_g), yet x2 = 1e9 fits b exactly; the
+    # column-weighted KKT check releases x2 (found in an external review)
+    C  = np.array([[1.0, -1e-9]])
+    ref = lsq_linear(C, np.array([-1.0]), bounds=(0, 1e12), method="bvls",
+                     tol=1e-13).x
+    assert _close(ref, [0.0, 1e9], 1e-3)
+    for s in (1.0, 1e-6, 1e4):
+        for sc in (False, True):
+            c, msg = _warns(lambda: CLSP().solve(C=s * C, b=np.array([-s]),
+                                                 bounds=(0, 1e12), scale=sc,
+                                                 final=False))
+            tag = f"s={s}, scale={sc}"
+            assert not msg and c.status["step1"] == "converged", tag
+            assert _close(c.zhat.ravel() / [1.0, 1e9], [0.0, 1.0], 1e-9), tag
+            assert c.residual <= 1e-12 * s, tag
+    c = CLSP().solve(C=C, b=np.array([-1.0]), bounds=(0, 1e12), alpha=1.0)
+    assert c.status["final"] == "optimal" and c.residual < 1e-12
+
+def test_control_validation():
+    # malformed options raised NumPy's ValueError or AttributeError, or
+    # were accepted (cond_tolerance = NaN gave kappaA = NaN)
+    bad = [(dict(cond_tolerance="bad"),        "cond_tolerance must be"),
+           (dict(cond_tolerance=np.nan),       "cond_tolerance must be"),
+           (dict(cond_tolerance=1.5),          "cond_tolerance must be"),
+           (dict(scale=np.zeros((2, 2))),      "scale must be None, True"),
+           (dict(final=np.zeros(2)),           "final must be None, True"),
+           (dict(slack_sign="yes"),            "slack_sign must be None"),
+           (dict(zero_diagonal=2),             "zero_diagonal must be"),
+           (dict(problem=[]),                  "problem must be a string"),
+           (dict(r=1j),                        "refinement iterations")]
+    for kw, text in bad:
+        try:
+            CLSP().solve(C=[[1.0, 1.0]], b=[1.0], **kw)
+        except CLSPError as e:
+            assert text in str(e), f"{kw}: {e}"
+        else:
+            raise AssertionError(f"no CLSPError for {kw}")
+    c = CLSP().solve(C=[[1.0, 1.0]], b=[1.0], cond_tolerance=1e-10,
+                     scale=np.True_, final=1)
+    assert np.isfinite(c.kappaA)
+    # ValueError, and "no" printed
+    for d in (np.array([True, False]), np.array([]),
+              np.nan, "no", None, 2, 1.0):
+        try:
+            c.summary(display=d)
+        except CLSPError as e:
+            assert "display must be True or False" in str(e)
+        else:
+            raise AssertionError(f"no CLSPError for display={d!r}")
+    assert isinstance(c.summarize(display=np.False_), dict)
+
+def test_complex_empty_and_malformed_inputs():
+    # complex data were made real (with a ComplexWarning), empty bounds
+    # meant "no bounds", and other inputs leaked NumPy exceptions (found in
+    # an external review)
+    I2  = np.eye(2)
+    fit = lambda: CLSP().solve(C=I2, b=[1.0, 2.0])
+    cvm = lambda: CLSP().solve(C=I2, M=np.tile(I2, (3, 1)), b=[1.0, 2.0] * 4)
+    # 0-D: TypeError from len()
+    bad = [(lambda: CLSP().solve(C=I2, b=np.array([1 + 2j, 3 + 4j])),
+            "b must be real, not complex"),
+           (lambda: CLSP().solve(C=[[1j, 0], [0, 1]], b=[1, 2]),
+            "C must be real, not complex"),
+           (lambda: CLSP().solve(C=I2, b=[1, 2], bounds=np.array([0j, 1])),
+            "bounds must be real"),
+           (lambda: CLSP().solve(C=I2, b=[-1, 2], bounds=[]),
+            "non-empty sequence"),
+           (lambda: CLSP().solve(C=I2, b=[1, 2], bounds=np.zeros((2, 2, 2))),
+            "1 or 2 dimensions"),
+           (lambda: CLSP().solve(C=I2, b=[1, 2], bounds=np.array(1.0)),
+            "1 or 2 dimensions"),
+           (lambda: CLSP().solve(C=I2, b=[1, 2], bounds=np.array(1j)),
+            "1 or 2 dimensions"),
+           (lambda: CLSP().solve(C=I2, b=[10 ** 400, 2]),
+            "b must be a numeric array"),
+           (lambda: fit().solve(b="bad"),            "b must be a numeric"),
+           (lambda: fit().solve(b=[1j, 1]),          "b must be real"),
+           (lambda: fit().ttest(seed="bad"),         "seed must be None"),
+           (lambda: fit().ttest(seed=True),          "seed must be None"),
+           (lambda: fit().ttest(distribution=42),    "Unsupported distrib"),
+           (lambda: fit().ttest(simulate="no"),      "simulate must be True"),
+           (lambda: fit().corr(reset="no"),          "reset must be True"),
+           (lambda: cvm().cv_alpha(folds=2, seed="bad"), "seed must be None"),
+           (lambda: cvm().cv_alpha(folds=2, refit="no"), "refit must be True")]
+    for f, text in bad:
+        try:
+            _warns(f)
+        except CLSPError as e:
+            assert text in str(e), f"{text}: {e}"
+        else:
+            raise AssertionError(f"no CLSPError: {text}")
+
+A_NEARSING = np.array([                                # σ_min = 8.8e-8
+    [ 0.61935309407138261, -1.2167924083453727, -1.5246362518247628e-07],
+    [-0.82568769889839921,  0.91973652525788208, -1.149183801246941e-07],
+    [-0.87276404813213915,  0.6583360870885584, -9.6840414280791149e-08]])
+B_NEARSING = np.array([-0.7626075298656968, 0.49589843989378335,
+                        0.67571592094344679])
+
+def test_step2_error_in_solution_units():
+    # the unique solution is (0, 0.66266, 0); Step 2 moved x3 to 1.98
+    # (α = 0) along the singular value 8.8e-8, which changes A_k·z by only
+    # 1.7e-7, and returned 'optimal'; the equality error is now also
+    # checked in the units of z, ‖A_k⁺(A_k·z − w*)‖₂ ≤ tol_v (found in an
+    # external review)
+    for alpha in (0.0, 0.5, 1.0):
+        c, msg = _warns(lambda: CLSP().solve(C=A_NEARSING, b=B_NEARSING,
+                                             bounds=(0, 2), alpha=alpha))
+        assert _close(c.x, [0.0, 0.66265959, 0.0], 1e-6), f"α={alpha}"
+        assert (c.status["final"].startswith("fallback")) == bool(msg)
+    c = CLSP().solve(C=A_NEARSING, b=B_NEARSING, bounds=(0, 2), alpha=1.0)
+    assert c.status["final"] == "optimal"
+
+# columns 1 and 6 of A_TWIN are identical; x1 = 0.25 and x6 <= 1e12
+A_TWIN   = np.array([[-1.319748979271921,  -1.0201641566085806,
+                      -0.2866763834297786, -0.8988931919207235,
+                      -1.2593320600379818, -1.319748979271921],
+                     [ 1.9816536866094352,  0.3499935699115354,
+                      -1.3834283906635385,  0.5995160208189638,
+                      -0.4197290389705015,  1.9816536866094352],
+                     [-1.2494959662117544,  1.1949151241897005,
+                       0.0837769092022445, -0.33798540282345535,
+                       1.1426740595568101, -1.2494959662117544],
+                     [ 1.6895758580800802,  1.5622088249539394,
+                      -0.6978104151834387, -0.9850255183975165,
+                       0.6202994301282763,  1.6895758580800802]])
+B_TWIN   = np.array([-0.8172310412556023,  0.7223854800001627,
+                     -0.8807337799501674, -0.03245072305144848])
+# the last column of A_WEAK is of order 1e-6; the feasible set is a point
+A_WEAK   = np.array([[-0.41811439069407585, 1.7445990244100706,
+                      -1.497580312956893,   1.2399499671335357,
+                      -0.21777532141133146, 7.411881327721536e-07],
+                     [ 1.92272520175798,   -0.23071664171379133,
+                      -2.0135264796754604, -0.19168459898029142,
+                      -1.0581011421657343,  1.1918381848341519e-06],
+                     [ 1.1934827444383267, -0.8990241536514977,
+                       0.9000114591501888,  0.7136959510878421,
+                      -1.3521806353176822, -1.0959295289641297e-06],
+                     [ 0.9680897109976186,  0.6499385373146537,
+                      -0.13851095400147087, 0.7754552756968945,
+                       0.7863263777577351, -1.6773274780700297e-06]])
+B_WEAK   = np.array([-0.15742872678687195, 1.1226438151998286,
+                      0.6266721454332336, -1.1153888047900817])
+
+def test_step2_loose_bound_and_weak_column():
+    # an upper bound of 1e12, inactive at every minimizer, degraded
+    # CLARABEL: objective 0.0344529 instead of 0.0343947 (α = 0.2),
+    # reported as 'optimal'; ECOS (the Lasso solver before) returned
+    # x6 = 1.99833 instead of 2 on a column of order 1e-6 (found in an
+    # external stress test)
+    bounds = [(0.25, 0.25)] + [(-0.5, 2.0)] * 4
+    c      = CLSP().solve(C=A_TWIN, b=B_TWIN, alpha=0.2,
+                          bounds=bounds + [(-0.5, 1e12)])
+    a      = c.zhat0.ravel()                           # the anchor
+    ref    = a.copy()
+    ref[0], ref[5] = 0.25, a[5] - (0.25 - a[0])        # feasible: equal cols
+    f      = lambda z: 0.8 * np.sum(np.abs(z - a)) + 0.2 * np.sum((z - a)**2)
+    assert c.status["final"] == "optimal"
+    assert f(c.x.ravel()) <= f(ref) + 1e-9 and _close(c.x, ref, 1e-6)
+    c      = CLSP().solve(C=A_WEAK, b=B_WEAK, alpha=0.0,
+                          bounds=bounds + [(-0.5, 2.0)])
+    assert c.status["final"] == "optimal" and c.status["solver"] == "CLARABEL"
+    assert abs(c.x[5, 0] - 2.0) < 1e-6 and _close(c.x, c.zhat, 1e-6)
+
+def test_elastic_net_units_documented():
+    # the README (Limitations) states that 0 < α < 1 depends on the units of
+    # x, while α = 0 and α = 1 do not: x1 / s for b and the bounds times s
+    x1 = lambda alpha, s: CLSP().solve(C=A_LOOSE, b=s * B_LOOSE,
+                                       bounds=(0, 2 * s),
+                                       alpha=alpha).x[0, 0] / s
+    for alpha, ref in ((0.0, 0.3956), (1.0, 0.3492)):
+        assert all(abs(x1(alpha, s) - ref) < 1e-4 for s in (0.01, 1, 100))
+    assert abs(x1(0.5, 1) - 0.3956) < 1e-4             # the Lasso estimate
+    assert abs(x1(0.5, 100) - 0.3502) < 1e-4           # close to Ridge
+
+def test_huge_and_ragged_controls():
+    # integers too large for a float, ragged candidates and a non-string
+    # problem passed to canonize() leaked NumPy or Python exceptions
+    base = lambda: CLSP().solve(C=np.eye(2), M=np.tile(np.eye(2), (3, 1)),
+                                b=[1.0, 2.0] * 4, bounds=(0, 3))
+    bad  = [(lambda: base().canonize(C=np.eye(2), b=[1, 2], problem=[]),
+             "problem must be a string"),
+            (lambda: base().cv_alpha(alphas=[[0], [0.5, 1]]),
+             "alphas must be a sequence"),
+            (lambda: base().cv_alpha(folds=10 ** 400), "folds must be"),
+            (lambda: base().ttest(sample_size=10 ** 400),
+             "sample_size must be"),
+            (lambda: CLSP().solve(C=np.eye(2), b=[1, 2], rcond=10 ** 400),
+             "rcond must be"),
+            (lambda: CLSP().solve(C=np.eye(2), b=[1, 2],
+                                  tolerance=10 ** 400), "tolerance must be"),
+            (lambda: CLSP().solve(C=np.eye(2), b=[1, 2], r=10 ** 400),
+             "refinement iterations")]
+    for f, text in bad:
+        try:
+            _warns(f)
+        except CLSPError as e:
+            assert text in str(e), f"{text}: {e}"
+        else:
+            raise AssertionError(f"no CLSPError: {text}")
+    # folds > M rows
+    r, _ = _warns(lambda: base().cv_alpha(folds=10 ** 6))
+    assert not r["informative"] and "fewer M rows" in r["reason"]
+
+def test_cv_alpha_rounding_ties():
+    # M = W·C: every α predicts the held-out rows exactly, and the mean
+    # RMSEs differ only by rounding (1e-16 to 1e-9); with a tie threshold
+    # relative to an RMSE of ~0, this was reported as informative
+    rng = np.random.default_rng(5)
+    C   = rng.normal(size=(2, 4))
+    W   = rng.normal(size=(6, 2))
+    b_C = C @ np.array([1.0, 0.5, 0.0, 2.0])
+    c   = CLSP().solve(C=C, M=W @ C, b=np.r_[b_C, W @ b_C], bounds=(0, None))
+    r, msg = _warns(lambda: c.cv_alpha(folds=2, seed=71))
+    assert np.nanmax(r["cv_rmse_mean"]) < 1e-6
+    assert not r["informative"] and r["best"] == 1.0
+    assert any("same predictions" in m for m in msg)
+
+def _raises(func, text):
+    """Assert that func() raises a CLSPError whose message contains text."""
+    try:
+        func()
+    except CLSPError as e:
+        assert text in str(e), f"{text!r} not in {e}"
+    else:
+        raise AssertionError(f"no CLSPError ({text!r})")
+
+A_UNIT  = np.array([[-0.741969662134379,   -2.869942022614988,
+                      0.37524254100552845, -0.7750566908269465,
+                      1.4153575632783801,  -0.7419696621488822],
+                    [ 1.174423909942914,    1.2880655000223125,
+                     -0.5835881146409665,   0.66906665378994,
+                     -1.8059453661398224,   1.1744239099314642],
+                    [-1.1129796973984531,  -0.2218444242755765,
+                     -1.74251333984986,     1.0456019131155418,
+                      1.465581463816146,   -1.112979697400477],
+                    [-0.6029957115375566,   0.6966606286022076,
+                      1.035658814097594,    0.8544780184133662,
+                      0.9157246626129039,  -0.6029957115441571],
+                    [-0.14354514753494238, -0.4146175619282584,
+                     -1.1293449670256432,  -2.22130300070139,
+                      0.847034249411099,   -0.14354514754175707]])
+B_UNIT  = np.array([0.04003122216483584, -0.2634391995388381,
+                    0.5092753047914088,   0.8258035897713099,
+                   -0.20300842542200964])
+
+def test_large_units_step1():
+    # C and b in units of 1e9: the bound tolerance tolerance·max|b| was
+    # 44.7 for a box of width 1.2, the violations were not detected, and
+    # Step 1 returned (-0.3, -0.3, 0.9) with a squared residual of 9.25
+    # instead of (-0.3, -0.3, -0.3), 4.21 (found in an external review)
+    A = np.array([[2.0, 2.0, 1.0], [-1.0, -1.0, 0.0]])
+    b = np.array([-3.0, 2.0])
+    for s in (1.0, 1e6, 1e9, 1e12):
+        c, msg = _warns(lambda: CLSP().solve(C=s * A, b=s * b,
+                                             bounds=(-0.3, 0.9),
+                                             rcond=1e-8, alpha=1))
+        assert not msg and c.status["step1"] == "converged", (s, msg)
+        assert _close(c.zhat, [-0.3, -0.3, -0.3], 1e-12), (s, c.zhat)
+
+def test_large_units_step2():
+    # C and b in units of 1e6: the equality rows of Step 2 were rescaled
+    # only if small, and the solver returned 'optimal_inaccurate' with the
+    # Ridge objective 0.5574 instead of 0.0936 (Lasso: 1.2212 instead of
+    # 0.5739), which passed the verification (found in an external review)
+    for alpha in (0.0, 0.5, 1.0):
+        obj = []
+        for s in (1.0, 1e3, 1e6, 1e9):
+            c, msg = _warns(lambda: CLSP().solve(C=s * A_UNIT, b=s * B_UNIT,
+                                                 bounds=(-0.3, 0.9),
+                                                 rcond=1e-8, alpha=alpha))
+            d   = c.z.ravel() - c.zhat0.ravel()
+            obj += [(1 - alpha) * np.abs(d).sum() + alpha * (d ** 2).sum()]
+            assert not msg and c.status["final"] == "optimal", (s, msg)
+        assert np.ptp(obj) <= 1e-6, (alpha, obj)       # as for s = 1
+    assert abs(obj[0] - 0.0935942435) <= 1e-8          # CVXPY, the same fiber
+
+def test_general_dimensions_and_Q():
+    # m, p of a general problem only shape x and were used unchecked (a
+    # TypeError for "bad", a reshape ValueError for m = 3, 2 variables); a
+    # Q without matching M rows raised numpy's concatenation ValueError
+    kw = dict(C=np.eye(2), b=[1, 2])
+    for bad, text in (({"m": "bad"}, "m must be a positive"),
+                      ({"p": "bad"}, "p must be a positive"),
+                      ({"m": 2.5},   "m must be a positive"),
+                      ({"m": True},  "m must be a positive"),
+                      ({"m": 3},     "do not match the 2 columns"),
+                      ({"m": 2, "p": 2}, "do not match the 2 columns")):
+        _raises(lambda: CLSP().solve(**kw, **bad), text)
+    assert CLSP().solve(**kw, m=1, p=2).x.shape == (1, 2)
+    assert CLSP().solve(**kw, m=2.0).x.shape    == (2, 1)
+    assert CLSP().solve(**kw, p=2).x.shape      == (1, 2)
+    _raises(lambda: CLSP().canonize(C=np.eye(2), b=[1, 2],
+                                    Q=np.ones((2, 1))),
+            "M and Q must have the same number of rows: 0 vs 2")
+
+def test_corr_threshold_and_zero_b_bands():
+    # a NaN threshold returned an empty correlogram, a string raised a
+    # UFuncTypeError and a complex one was accepted; b = 0 gave NaN bands
+    # (0·inf) with a RuntimeWarning
+    c = CLSP().solve(C=np.eye(2), M=np.tile(np.eye(2), (3, 1)),
+                     b=[1, 2] * 4, bounds=(0, 3))
+    for bad in ("bad", np.nan, np.inf, 1 + 2j, [0.1], True, None):
+        _raises(lambda: c.corr(threshold=bad),
+                "threshold must be a finite number")
+    assert len(c.corr(threshold=Fraction(0, 1))["constraint"]) == 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        c = CLSP().solve(C=np.eye(2), b=[0, 0])
+    assert np.all(c.z_lower == -np.inf) and np.all(c.z_upper == np.inf)
+    assert np.all(c.x_lower == -np.inf) and np.all(c.x_upper == np.inf)
+
+def test_Z_subspace_step2():
+    # Z = diag(1, 0) with C, b in units of 1e12 and `scale`: the excluded
+    # coordinate (a zero column of A·Z, d = 1) was free in Step 2, and the
+    # solver noise in v = u / s_u, s_u = 5e11, gave x = (0.5, 0.3026) and
+    # a residual of 1.97e11 instead of 5e11, reported as 'optimal' (found
+    # in an external review); at unit 1, x_2 was 9.8e-10
+    for s in (1.0, 1e6, 1e12):
+        for alpha in (0.0, 0.5, 1.0):
+            for scale in (False, True):
+                c, msg = _warns(lambda: CLSP().solve(
+                    C=s * np.array([[1.0, 1.0]]), b=[s], Z=np.diag([1, 0]),
+                    bounds=[(0, 0.5), (0, 1)], scale=scale, alpha=alpha))
+                assert not msg and c.status["final"] == "optimal", msg
+                assert c.x[1, 0] == 0.0 and _close(c.x[0], [0.5], 1e-12)
+                assert abs(c.residual - c.rho) <= 1e-12 * s, (s, alpha)
+                assert c.zhat[1, 0] == 0.0 and c.zhat0[1, 0] == 0.0
+    Z = np.array([[0.5, 0.5, 0.0], [0.5, 0.5, 0.0], [0.0, 0.0, 1.0]])
+    c = CLSP().solve(C=[[1.0, 2.0, 0.0], [0.0, 1.0, 1.0]], b=[1, 2], Z=Z,
+                     alpha=0)                          # not diagonal: Z·z = z
+    assert np.linalg.norm(Z @ c.z - c.z) <= 1e-14
+
+def test_solver_masked_dates_and_canonize():
+    # a list or an array of solvers raised numpy's or R's "truth value is
+    # ambiguous"; a masked b used its hidden value (x = (99, 2)); dates were
+    # used as days or seconds since 1970; canonize() accepted NaN and a b
+    # with fewer rows than A (found in an external review)
+    kw = dict(C=np.eye(2), b=[1, 2])
+    for bad in (np.array(["OSQP", "CLARABEL"]), ["OSQP"], 5):
+        _raises(lambda: CLSP().solve(**kw, solver=bad),
+                "solver must be None or the name of a CVXPY solver")
+    assert _close(CLSP().solve(**kw, solver=None).x, [[1], [2]], 1e-12)
+    c = CLSP().solve(C=[[1.0, 1.0]], b=[1], bounds=[(0, 0.2), (0, None)],
+                     alpha=1, solver="clarabel")       # as cp.CLARABEL
+    assert c.status["solver"] == "CLARABEL" and c.status["final"] == "optimal"
+    _raises(lambda: CLSP().solve(C=np.eye(2), b=np.ma.array([99.0, 2.0],
+                                                            mask=[1, 0])),
+            "b must not contain masked (missing) values")
+    assert _close(CLSP().solve(C=np.eye(2), b=np.ma.array([1.0, 2.0])).x,
+                  [[1], [2]], 1e-12)                   # no masked entry
+    d = np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[D]")
+    for b in (d, d.astype("datetime64[s]"), d - d[0]):
+        _raises(lambda: CLSP().solve(C=np.eye(2), b=b),
+                "b must be numeric, not a date or time")
+    _raises(lambda: CLSP().solve(C=[d], b=[1]),
+            "C must be numeric, not a date or time")
+    _raises(lambda: CLSP().canonize(C=np.eye(2), b=[np.nan, 1]),
+            "C, S, M, Q and b must be finite")
+    _raises(lambda: CLSP().canonize(C=np.eye(2), b=[1]),
+            "A has 2, but b has 1")
+
+def test_nested_masks_dates_and_conversion():
+    # a masked array or dates inside a list or an object array bypassed the
+    # check of the outer object (x = (99, 2), (20454, 20455)), and a
+    # failing __array__ raised its RuntimeError (found in an external
+    # review)
+    m = np.ma.array([99.0, 2.0], mask=[1, 0])
+    o = np.empty(1, dtype=object)                      # an object array
+    o[0] = m                                           # holding m
+    for b in ([m], [np.ma.masked, 2.0], o):
+        _raises(lambda: CLSP().solve(C=np.eye(2), b=b),
+                "b must not contain masked (missing) values")
+    _raises(lambda: CLSP().solve(C=[m, [0.0, 1.0]], b=[1, 2]),
+            "C must not contain masked (missing) values")
+    d = np.datetime64("2026-01-01")
+    for b in (np.array([d, d], dtype=object), [d, 2], [[d], [2]],
+              [datetime.date(2026, 1, 1), 2], [datetime.timedelta(1), 2],
+              (datetime.datetime(2026, 1, 1), 2)):
+        _raises(lambda: CLSP().solve(C=np.eye(2), b=b),
+                "b must be numeric, not a date or time")
+    class Broken:
+        def __array__(self, *args, **kwargs):
+            raise RuntimeError("array conversion failed")
+    try:
+        CLSP().solve(C=np.eye(2), b=Broken())
+    except CLSPError as e:
+        assert "could not be converted" in str(e)
+        assert isinstance(e.__cause__, RuntimeError)   # the original cause
+    else:
+        raise AssertionError("no CLSPError")
+    assert _close(CLSP().solve(C=[[np.float64(1), 0], [0, 1]],
+                               b=(1, np.int64(2))).x, [[1], [2]], 1e-12)
+
+def test_cyclic_inputs():
+    # a list or object array that contains itself was walked forever by the
+    # check of masks and dates (found in an external review); a list
+    # repeated without a cycle is still accepted
+    bad = []
+    bad.append(bad)
+    o   = np.empty(1, dtype=object)
+    o[0] = o
+    t   = [1.0]
+    t.append([t])                                      # deeper cycle
+    for b in (bad, o, t, [[1.0], bad]):
+        _raises(lambda: CLSP().solve(C=np.eye(2), b=b),
+                "b must not contain itself (a cyclic list or array)")
+    _raises(lambda: CLSP().solve(C=[[1.0, 0.0], bad], b=[1, 2]),
+            "C must not contain itself")
+    a   = [1.0, 0.0]
+    assert _close(CLSP().solve(C=[a, [0.0, 1.0]], b=[a[0], a[0]]).x,
+                  [[1], [1]], 1e-12)
+    r   = [1.0]
+    assert _close(CLSP().solve(C=np.eye(2), b=[r, r]).x, [[1], [1]], 1e-12)
+
+def test_polish_objective_and_empty_matrices():
+    # the polish fixed u_3 and solved the free pair exactly, although its
+    # columns differ by 1e-6: an error of 1.5e-7 in w (within tol_eq)
+    # moved u_F by 0.3 along the near-null direction, and the worse point
+    # (objective 0.36 instead of 0.27) passed the checks; with Accelerate,
+    # a Ridge objective of 0.0936 became 0.557, reported as "optimal"
+    from clsp.solver import _polish
+    A   = np.array([[1.0, 1.0, 0.5], [1.0, 1.0 + 1e-6, 0.2]])
+    u   = np.array([[0.1], [0.1], [0.5]])
+    u0  = np.zeros((3, 1))
+    sv  = np.linalg.svd(A[:, :2])
+    w   = A @ u + 1.5e-7 * sv[0][:, [1]]               # near-null direction
+    lb, ub = np.array([-1, -1, 0.5]), np.array([1, 1, 0.5])
+    z, polished = _polish(A, np.eye(2), w, u0, u, lb, ub, 1e-6, 1e-6, 1e-6,
+                          1e-9)
+    assert not polished and np.array_equal(z, u)
+    z, polished = _polish(A, np.eye(2), A @ u, u0, u, lb, ub, 1e-6, 1e-6,
+                          1e-6, 1e-9)                  # an exact w: accepted
+    assert polished and _close(z, u, 1e-9)
+    # the reported case: near-equal columns 1 and 6, x_5 at its bound
+    C   = np.array([[-0.741969662134379, -2.869942022614988,
+                     0.37524254100552845, -0.7750566908269465,
+                     1.4153575632783801, -0.7419696621488822],
+                    [1.174423909942914, 1.2880655000223125,
+                     -0.5835881146409665, 0.66906665378994,
+                     -1.8059453661398224, 1.1744239099314642],
+                    [-1.1129796973984531, -0.2218444242755765,
+                     -1.74251333984986, 1.0456019131155418,
+                     1.465581463816146, -1.112979697400477],
+                    [-0.6029957115375566, 0.6966606286022076,
+                     1.035658814097594, 0.8544780184133662,
+                     0.9157246626129039, -0.6029957115441571],
+                    [-0.14354514753494238, -0.4146175619282584,
+                     -1.1293449670256432, -2.22130300070139,
+                     0.847034249411099, -0.14354514754175707]])
+    b   = np.array([0.04003122216483584, -0.2634391995388381,
+                    0.5092753047914088, 0.8258035897713099,
+                    -0.20300842542200964])
+    for k in (1.0, 1e3, 1e6):
+        m   = CLSP().solve(C=k * C, b=k * b, bounds=(-0.3, 0.9), alpha=1,
+                           rcond=1e-8)
+        f   = float(np.sum((m.z - m.zhat0) ** 2))
+        # CLARABEL value
+        assert f <= 0.0935942435168 * (1 + 1e-6), (k, f)
+        assert m.status["final"] == "optimal"
+    # SciPy 1.13 (LAPACK) fails on empty matrices: emulated here
+    la_real = clsp.solver.la
+    class _LA:
+        def __getattr__(self, name):
+            f = getattr(la_real, name)
+            if name not in ("svd", "pinv", "null_space"):
+                return f
+            def g(x, *args, **kwargs):
+                if np.asarray(x).size == 0:
+                    raise ValueError("Internal work array size computation "
+                                     "failed: -10")
+                return f(x, *args, **kwargs)
+            return g
+    clsp.solver.la = _LA()
+    try:
+        m   = CLSP().solve(C=np.eye(2), b=[1, 2], bounds=(0, 0))
+        assert np.array_equal(m.x, np.zeros((2, 1)))   # every bound active
+        assert m.status["final"] == "optimal"
+        m   = CLSP().solve(C=np.eye(2), b=[1, 2], bounds=[(0, 0), (0, 3)])
+        assert _close(m.x, [[0], [2]], 1e-8)
+        m   = CLSP().solve(M=np.eye(2), b=[1.0, 2.0])  # no C rows: kappaB
+        assert _close(m.x, [[1], [2]], 1e-10)
+    finally:
+        clsp.solver.la = la_real
+
+def test_empty_design_without_lapack_or_solver():
+    # an empty canonical system (no rows or no columns) reaches neither
+    # LAPACK (SciPy 1.13 failed in DGESDD) nor CVXPY (CVXPY 1.8.1 rejects an
+    # empty Variable), both emulated here; Step 2 returns the anchor clipped
+    # to the bounds, the exact minimizer of a separable objective (rclsp)
+    la_real, var_real = clsp.solver.la, cp.Variable
+    class _LA:
+        def __getattr__(self, name):
+            f = getattr(la_real, name)
+            def g(x, *args, **kwargs):
+                if np.asarray(x).size == 0:
+                    raise ValueError("Internal work array size computation "
+                                     "failed: -10")
+                return f(x, *args, **kwargs)
+            return g if callable(f) else f
+    def var(shape=(), *args, **kwargs):
+        if 0 in np.atleast_1d(shape):
+            raise ValueError(f"Invalid dimensions {shape}.")
+        return var_real(shape, *args, **kwargs)
+    clsp.solver.la, cp.Variable = _LA(), var
+    try:
+        E   = np.empty((0, 2))
+        for a in (0.0, 0.5, 1.0):
+            m, msg = _warns_all(lambda: CLSP().solve(
+                C=E, b=[], alpha=a, bounds=[(1, 2), (-1, 0.5)]))
+            assert not msg and m.status["final"] == "optimal"
+            assert m.status["solver"] == "none (no equality rows)"
+            # 0, clipped
+            assert np.array_equal(m.x.ravel(), [1.0, 0.0])
+        for C, b in ((E, []), (np.empty((0, 0)), []),
+                     (np.empty((2, 0)), [1.0, 2.0])):
+            for final in (False, True):
+                m, msg = _warns_all(lambda: CLSP().solve(C=C, b=b,
+                                                         final=final))
+                assert not msg and m.rank == 0 and np.all(m.z == 0)
+                # sd(b) = 0
+                assert np.isinf(m.nrmse) or C.shape[0] > 0
+        _, msg = _warns_all(lambda: CLSP().solve(C=E, b=[]).summary())
+        assert not msg                                 # ±inf bands: sd NaN
+    finally:
+        clsp.solver.la, cp.Variable = la_real, var_real
+    m, msg = _warns_all(lambda: CLSP().solve(C=[[1.0, 2.0]], b=[5.0]))
+    _, msg = _warns_all(lambda: (m.corr(), m.summary()))
+    assert not msg and np.isnan(m.rmsa)                # one row: no pair
 
 # Plain-script runner
 if __name__ == "__main__":

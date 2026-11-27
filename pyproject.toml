@@ -26,8 +26,8 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Information Analysis"
 ]
 dependencies = [
-  "numpy>=1.24",
-  "scipy>=1.10",
+  "numpy>=2.0",
+  "scipy>=1.13",
   "cvxpy>=1.8.1",
   "ecos>=2.0",
   "osqp>=0.6",
@@ -38,6 +38,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/econcz/pyclsp"
 "Bug Tracker" = "https://github.com/econcz/pyclsp/issues"
+Changelog = "https://github.com/econcz/pyclsp/blob/main/CHANGELOG.md"
 
 [build-system]
 requires = ["setuptools>=77", "wheel"]
@@ -45,3 +46,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["clsp"]
+
+[tool.setuptools.data-files]
+"share/doc/pyclsp" = ["CHANGELOG.md"]
