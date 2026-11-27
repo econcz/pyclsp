@@ -11,6 +11,7 @@ import scipy.linalg   as     la
 import cvxpy          as     cp
 from   scipy.sparse   import csc_matrix
 from   scipy.optimize import lsq_linear, linprog
+from   .utils         import _numeric, _finite
 
 def CLSPSolveInstance(
     self, problem:         str   = "",   C: np.ndarray | None = None,
@@ -36,7 +37,7 @@ def CLSPSolveInstance(
     This method performs a two-step estimation:
     (1) a pseudoinverse-based solution using either the Moore–Penrose or
         Bott–Duffin inverse, optionally iterated for convergence;
-    (2) a convex-programming correction using Lasso, Ridge, or Elastic Net
+    (2) a convex-programming correction using Lasso, Ridge or Elastic Net
         regularization (if enabled).
 
     Parameters
@@ -47,23 +48,33 @@ def CLSPSolveInstance(
         - 'cmls' or 'rp' : constrained modular least squares or RP-type.
         - ''     or other: General CLSP problems (user-defined C and/or M).
 
-    C, S, M : np.ndarray or None
-        Blocks of the constraint matrix A = [C | S; M | Q].
+    C, S, M : array_like or None
+        Blocks of the constraint matrix A = [C | S; M | Q] (arrays, lists
+        or tuples; non-numeric, ragged or > 2-D inputs, masked entries of
+        an np.ma array and dates or times (datetime64, timedelta64,
+        datetime), also inside lists, tuples and object arrays, raise a
+        CLSPError, as does a failing conversion method such as __array__
+        (with its exception as the cause), also in b and Z).
         If `C` and/or `M` are provided, the matrix A is constructed
         accordingly. If both are None and A is not yet defined, an error
         is raised. The rows of C and M are both fitted in the least-squares
         sense.
 
-    b : np.ndarray or None
+    b : array_like or None
         Right-hand side vector. Must have as many rows as A. Required. If
         C, M and (m, p) are not provided, the stored specification (A
         without Q) is reused with the new b.
 
     m, p : int or None
-        Dimensions of X ∈ ℝ^{m×p}, relevant for allocation problems ('ap').
+        Dimensions of X ∈ ℝ^{m×p}, relevant for allocation problems ('ap');
+        positive whole numbers (whole floats such as 2.0 are accepted). In
+        other problems, they only set the shape of x: m·p (or m or p alone,
+        a divisor) must match the number of columns of C and M (else a
+        CLSPError).
 
     i, j : int, default = 1
-        Grouping sizes for row and column sum constraints in AP problems.
+        Grouping sizes for row and column sum constraints in AP problems;
+        positive whole numbers that divide m and p.
 
     zero_diagonal : bool, default = False
         If True, adds soft model rows x_kk = 0 for the diagonal of X in AP
@@ -76,12 +87,17 @@ def CLSPSolveInstance(
         When `r > 1`, the slack block Q is updated iteratively to improve
         feasibility in underdetermined or ill-posed systems:
         Q = diag(-sign(e_M)), e_M = b_M - M·x, with entries
-        |e_i| ≤ tolerance · max(1, ‖b‖₂) set to zero.
+        |e_i| ≤ tolerance · max(‖b‖₂, ‖M·x‖₂) set to zero. A whole number
+        ≥ 1 (else a CLSPError). With scale=False, Q has entries ±1 in any
+        units, so a common rescaling of C, S, M and b can change the
+        estimate for r > 1; with scale=True, it does not.
 
     Z : np.ndarray or None
         A symmetric idempotent matrix (projector) defining the subspace for
         Bott–Duffin pseudoinversion. If None, the identity matrix is used,
-        reducing to the Moore–Penrose case.
+        reducing to the Moore–Penrose case. zhat0, zhat and z lie in the
+        subspace of Z (projected by Z; the coordinates with Z_jj = 0 of a
+        diagonal Z are exactly 0, also in Step 2).
 
     rcond : float, bool or None, default = None
         Relative cutoff on the singular values of A·Z. A_k is A·Z with the
@@ -89,12 +105,15 @@ def CLSPSolveInstance(
         (zhat0 = A_k⁺·b and the bounded fit), for w* and in Step 2:
         - False: sqrt(max(A.shape) · eps) (initial value)
         - True : `tolerance`
-        - float: the given cutoff
+        - float: the given cutoff, finite and in [0, 1)
         - None : the stored value is kept
+        Any other value (e.g. NaN, a negative number or a value ≥ 1, which
+        would discard every singular value) raises a CLSPError.
 
     tolerance : float or None, default = None
         Convergence tolerance for NRMSE change between iterations (the
-        iteration also stops if NRMSE = inf in both, i.e. sd(b) = 0).
+        iteration also stops if NRMSE = inf in both, i.e. sd(b) = 0). It
+        must be a finite positive number (else a CLSPError).
 
     iteration_limit : int or None, default = None
         Maximum number of iterations allowed in the refinement loop and of
@@ -106,22 +125,35 @@ def CLSPSolveInstance(
         A_k·z = w*, `bounds` and `slack_sign`, where w* = A_k·zhat. For
         Z = I and α = 1, z is the minimum-norm (bounded) least-squares
         solution. A feasible zhat0 is returned without a solver
-        (status["solver"] = "none (anchor feasible)"). If the solver fails
-        or the equality or bound error of z exceeds
-        tol_v = sqrt(tolerance) · max(1, ‖b‖₂), z = zhat is returned with
-        a RuntimeWarning; OSQP is first retried with CLARABEL
-        (status["retry"]). For α = 1, a verified solution is polished on
-        its active set (status["polish"]). If None, the stored value is
-        kept (initially True).
+        (status["solver"] = "none (anchor feasible)"), and so is zhat0
+        clipped to the bounds, the exact minimizer, if A has no rows or no
+        columns ("none (no equality rows)"). If the solver fails
+        or the bound error of z exceeds tol_v = sqrt(tolerance) · s_u,
+        s_u = ‖zhat‖∞ (else ‖zhat0‖∞, else 1; in u = D⁻¹·z; the program
+        is solved in v = u / s_u), or its equality error exceeds
+        sqrt(tolerance) · f, or exceeds tol_v in the units of z,
+        ‖A_k⁺·(A_k·z − w*)‖₂ (a small singular value can hide a large
+        error in z), or its objective exceeds that of zhat (which
+        is feasible) by more than sqrt(tolerance) · max(f(zhat),
+        tolerance · (s_u + s_u²)), z = zhat is returned with a
+        RuntimeWarning; the default OSQP is first retried with CLARABEL
+        (status["retry"]). Bounds that no minimizer can reach (outside
+        z_a ± (2·r + tol_v), r = min(f(zhat) / (1 − α),
+        sqrt(f(zhat) / α))) are not passed to the solver, since a loose
+        bound degrades its accuracy. For α = 1, a verified solution is
+        polished on its active set (status["polish"]); the polished point
+        is kept only if its objective is not larger than that of the
+        solution (up to the tolerance of the comparison with zhat). If
+        None, the stored value is kept (initially True).
 
     alpha : float or None, default = None
         Regularization parameter in [0, 1]:
         - α = 0: Lasso (L1 norm)
         - α = 1: Ridge (L2 norm)
-        - 0 < α < 1: Elastic Net
-        If None, α = 1. Solved with ECOS (α = 0), OSQP (α = 1, with
-        eps_abs = eps_rel = 1e-10 and max_iter = 100000 unless given) or
-        CLARABEL (0 < α < 1), unless `solver` is passed in kwargs.
+        - 0 < α < 1: Elastic Net (its effect depends on the units of x)
+        If None, α = 1. Solved with CLARABEL (α < 1) or OSQP (α = 1,
+        with eps_abs = eps_rel = 1e-10 and max_iter = 100000 unless
+        given), unless `solver` is passed in kwargs.
 
     cond_tolerance : float or None, default = None
         Singular-value cutoff for the custom condition number function.
@@ -133,8 +165,10 @@ def CLSPSolveInstance(
         RuntimeWarning) and imposed as constraints in Step 2. One of:
         - None           : no bounds (a previously set value is kept).
         - (lo, hi)       : the same bounds for all x.
-        - [(lo, hi), ...]: one pair per x column (or a single pair).
-        None inside a pair denotes an unbounded side. Bounds require a
+        - [(lo, hi), ...]: one pair per element of x, i.e. per variable
+                             (a column shared by C and M), or a single pair.
+        None inside a pair denotes an unbounded side. The bounds apply to x
+        only; the slacks are restricted by slack_sign. Bounds require a
         diagonal (0/1) Z and must admit 0 where Z_jj = 0.
 
     slack_sign : bool or None, default = None
@@ -150,7 +184,11 @@ def CLSPSolveInstance(
         False).
 
     *args, **kwargs : optional
-        Additional arguments passed to the CVXPY solver backend.
+        Additional arguments passed to the CVXPY solver backend. `solver`
+        must be None (the default) or one solver name, a string in any
+        case (e.g. "clarabel"); a list or an array raises a CLSPError, and
+        a name that is not installed falls back to zhat with a
+        RuntimeWarning.
 
     Attributes Set
     ---------------
@@ -238,6 +276,20 @@ def CLSPSolveInstance(
         If the design matrix A or right-hand side b is malformed, inconsistent,
         not finite (NaN or inf in C, S, M, b or Z), or incompatible with the
         structural assumptions of the problem.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from clsp import CLSP
+    >>> # AP (TM): known row and column sums of a 3 x 3 matrix, x >= 0
+    >>> model = CLSP().solve(problem="ap", b=[1, 10, 10, 1, 10, 10], m=3, p=3,
+    ...                      bounds=(0, None))
+    >>> print(np.round(model.x, 4))
+    [[0.   0.5  0.5 ]
+     [0.5  4.75 4.75]
+     [0.5  4.75 4.75]]
+    >>> print(model.status["step1"], model.status["final"], model.status["solver"])
+    converged optimal OSQP
     """
     # (rmsa), (nrmse_ttest), (cv_alpha_result) Reset previous diagnostics
     self.rmsa,         self.rmsa_i          = None, []
@@ -249,45 +301,99 @@ def CLSPSolveInstance(
     self.nrmse_ttest_failures               = 0
     self.cv_alpha_result                    = None
 
+    # (controls) Scalar options, validated before any use
+    if not isinstance(problem, str):
+        raise self.error("problem must be a string.")
+    for name, v in (("final", final), ("slack_sign", slack_sign),
+                    ("scale", scale), ("zero_diagonal", zero_diagonal)):
+        if not (v is None or isinstance(v, (bool, np.bool_)) or
+                (isinstance(v, numbers.Integral) and v in (0, 1))):
+            raise self.error(f"{name} must be None, True or False.")
+    if  (cond_tolerance is not None and
+         (isinstance(cond_tolerance, (bool, np.bool_)) or
+          not isinstance(cond_tolerance, numbers.Real) or
+          not _finite(cond_tolerance) or
+          not 0.0 <= cond_tolerance < 1.0)):
+        raise self.error("cond_tolerance must be None or a finite number in "
+                         "[0, 1).")
+    if kwargs.get("solver", "") is None:               # None: the default
+        kwargs.pop("solver")                           # (and the retry)
+    # one name, e.g. not a list or an array
+    if "solver" in kwargs:
+        if not isinstance(kwargs["solver"], str):
+            # (a name that is not installed: fallback)
+            raise self.error("solver must be None or the name of a CVXPY "
+                             "solver (a string).")
+        kwargs["solver"] = kwargs["solver"].upper()
     # (A), (b) Construct a conformable canonical form for the CLSP estimator
-    if (C is not None or M is not None) or (m is not None and p is not None):
+    if  (C is not None or M is not None) or (m is not None and p is not None):
         self.canonize(problem, C, S, M, None, b,
                                m, p, i, j, zero_diagonal)
     elif self.A_base is None:
         raise self.error("At least one of C, M, m, or p must be provided.")
     elif b is not None:                                # stored A, new b
-        b      = np.asarray(b, dtype=np.float64).reshape(-1, 1)
+        b      = _numeric(b, "b", self.error, 1).reshape(-1, 1)
         if self.A_base.shape[0] != b.shape[0]:
             raise self.error(f"The matrix A and vector b must have the same "
                              f"number of rows: A has {self.A_base.shape[0]}, "
-                             f"but b has {b.shape[0]}")
+                             f"but b has {b.shape[0]}.")
         self.b = b
     self.A     = self.A_base                           # A without Q
     m, p       = self.spec["m"], self.spec["p"]        # dimensions of X
     if self.A.shape[0] != self.b.shape[0]:
         raise self.error(f"The matrix A and vector b must have the same "
                          f"number of rows: A has {self.A.shape[0]}, but "
-                         f"b has {self.b.shape[0]}")
+                         f"b has {self.b.shape[0]}.")
 
     # (zhat) (Iterated if r > 1) first-step estimate
-    if r < 1:
+    if (isinstance(r, (bool, np.bool_)) or not isinstance(r, numbers.Real)
+        or not _finite(r) or r != int(r) or r < 1):
         raise self.error("Number of refinement iterations r must be ≥ 1.")
-    if Z is not None:
-        self.Z               = Z
+    r = int(r)
+    if  Z is not None:
+        self.Z               = _numeric(Z, "Z", self.error)
     elif self.Z is None:
         self.Z               = np.eye(self.A.shape[1], dtype=np.float64)
     else:
         self.Z               = self.Z[0:self.A.shape[1], 0:self.A.shape[1]]
     if not (np.all(np.isfinite(self.A)) and np.all(np.isfinite(self.b)) and
             np.all(np.isfinite(self.Z))):
-        raise self.error("C, S, M, b and Z must be finite (no NaN or inf)")
+        raise self.error("C, S, M, b and Z must be finite (no NaN or inf).")
     if rcond           is not None:
-        self.rcond           = rcond
+        if isinstance(rcond, np.bool_):
+            rcond = bool(rcond)
+        if (not isinstance(rcond, bool) and
+            not (isinstance(rcond, numbers.Real) and _finite(rcond) and
+                 0.0 <= rcond < 1.0)):
+            raise self.error("rcond must be None, True, False or a finite "
+                             "number in [0, 1).")
+        self.rcond           = (rcond if isinstance(rcond, bool) else
+                                float(rcond))          # e.g. a Fraction
     if tolerance       is not None:
-        self.tolerance       = tolerance
+        if (isinstance(tolerance, (bool, np.bool_)) or
+            not isinstance(tolerance, numbers.Real) or
+            not _finite(tolerance) or tolerance <= 0.0):
+            raise self.error("tolerance must be a finite positive number.")
+        # np.isclose() fails on a Fraction
+        self.tolerance       = float(tolerance)
     if iteration_limit is not None:
-        self.iteration_limit = iteration_limit
+        if (isinstance(iteration_limit, (bool, np.bool_)) or
+            not isinstance(iteration_limit, numbers.Real) or
+            not _finite(iteration_limit) or iteration_limit < 1 or
+            iteration_limit != int(iteration_limit)):
+            raise self.error("iteration_limit must be a positive whole "
+                             "number.")
+        self.iteration_limit = int(iteration_limit)
     if bounds          is not None:
+        if isinstance(bounds, np.ndarray) and (np.iscomplexobj(bounds) or
+                                               not 1 <= bounds.ndim <= 2):
+            # 0-D: no len(); a complex scalar in a list fails below
+            raise self.error("bounds must be real (not complex) and have "
+                             "1 or 2 dimensions.")
+        if (isinstance(bounds, str) or not hasattr(bounds, "__len__") or
+            len(bounds) == 0):                         # [] is not "None"
+            raise self.error("bounds must be None, a (lo, hi) pair, or a "
+                             "non-empty sequence of (lo, hi) pairs.")
         self.bounds          = bounds
     if slack_sign      is not None:
         self.slack_sign      = bool(slack_sign)
@@ -302,7 +408,7 @@ def CLSPSolveInstance(
         raise self.error(f"Matrix Z must be symmetric, idempotent and "
                          f"match the number of columns in A: expected "
                          f"({self.A.shape[1]}, {self.A.shape[1]}), "
-                         f"got {self.Z.shape}")
+                         f"got {self.Z.shape}.")
     # (x_lb), (x_ub) Bounds on x and, if signed, on the S-block slacks
     n_x        = self.C_idx[1]
     try:
@@ -324,7 +430,7 @@ def CLSPSolveInstance(
     except (TypeError, ValueError):
         raise self.error(f"bounds must be None, a (lo, hi) pair, or a "
                          f"sequence of {n_x} (or 1) (lo, hi) pairs with "
-                         f"lo ≤ hi")
+                         f"lo ≤ hi.")
     self.x_lb  = np.broadcast_to(lb, (n_x,)).copy()
     self.x_ub  = np.broadcast_to(ub, (n_x,)).copy()
     S_idx      = self.S_idx if self.S_idx[0] is not None else (n_x, n_x)
@@ -337,21 +443,21 @@ def CLSPSolveInstance(
     bounded    = bool(np.any(np.isfinite(lb_z)) or np.any(np.isfinite(ub_z)))
     if bounded and not np.allclose(self.Z, np.diag(np.diag(self.Z)),
                                    atol=self.tolerance):
-        raise self.error("bounds require a diagonal (0/1) Z")
+        raise self.error("bounds require a diagonal (0/1) Z.")
     if bounded and np.any((np.diag(self.Z) < 0.5) & ((lb_z > 0) |
                                                     (ub_z < 0))):
         raise self.error("bounds conflict with Z: a coordinate excluded by "
-                         "Z (Z_jj = 0) is 0, but its bounds exclude 0")
+                         "Z (Z_jj = 0) is 0, but its bounds exclude 0.")
     if self.scale and not np.allclose(self.Z, np.diag(np.diag(self.Z)),
                                       atol=self.tolerance):
-        raise self.error("scale requires a diagonal (0/1) Z")
+        raise self.error("scale requires a diagonal (0/1) Z.")
 
     # (zhat) Bounded least squares on A_k, iterated if r > 1
     eps_cut    = lambda A: np.sqrt(max(A.shape) * np.finfo(float).eps)
     rtol       = lambda A: (eps_cut(A)     if self.rcond is False else
                             self.tolerance if self.rcond is True  else
                             self.rcond)
-    to_z       = lambda u: np.clip(d.reshape(-1, 1) * u,
+    to_z       = lambda u: np.clip(_in_Z(self.Z, d.reshape(-1, 1) * u),
                                    lb_z.reshape(-1, 1), ub_z.reshape(-1, 1))
     self.r_max = r
     r_max      = r if self.A.shape[0] > self.C_idx[0] else 1
@@ -360,25 +466,27 @@ def CLSPSolveInstance(
         if n_iter > 1:
             nrmse_prev = (lambda residuals, sd:
                           np.linalg.norm(residuals) / np.sqrt(sd.shape[0]) /
-                          np.std(sd) if np.std(sd) > 0                    else
+                          _sd(sd) if _sd(sd) > 0                    else
                           np.inf)(self.b - self.A @ self.zhat, self.b)
-            e          = (self.b[self.C_idx[0]:] -     # e_M = b_M - M·x
-                          self.A[self.C_idx[0]:, :self.C_idx[1]] @
+            Mx         = (self.A[self.C_idx[0]:, :self.C_idx[1]] @
                           self.zhat[:self.C_idx[1]])
-            e[np.abs(e) <= self.tolerance *            # rounding noise
-                           max(1.0, np.linalg.norm(self.b))] = 0.0
+            e          = self.b[self.C_idx[0]:] - Mx   # e_M = b_M - M·x
+            # rounding noise, relative to the scale of b, M·x
+            e[np.abs(e) <= self.tolerance *
+                           max(np.linalg.norm(self.b),
+                               np.linalg.norm(Mx))] = 0.0
             Q          = np.diagflat(-np.sign(e))
             self.A     = np.hstack([self.A_base[:, :S_idx[1]],
                                     np.vstack([np.zeros((self.C_idx[0],
                                                          Q.shape[1])), Q])])
             Z_delta    = self.A.shape[1] - self.Z.shape[0]
             if Z_delta > 0:                            # augment Z by I
-               self.Z  = np.block([[self.Z,
+                self.Z = np.block([[self.Z,
                                     np.zeros((self.Z.shape[0], Z_delta))],
                                    [np.zeros((Z_delta, self.Z.shape[1])),
                                     np.eye(Z_delta, dtype=np.float64)]])
-               lb_z    = np.r_[lb_z, np.full(Z_delta, -np.inf)]
-               ub_z    = np.r_[ub_z, np.full(Z_delta,  np.inf)]
+                lb_z   = np.r_[lb_z, np.full(Z_delta, -np.inf)]
+                ub_z   = np.r_[ub_z, np.full(Z_delta,  np.inf)]
         # (optional) column scaling D = diag(d), u = D⁻¹·z
         d                 = ((lambda n: 1.0 / np.where(n > 0, n, 1.0))(
                              np.linalg.norm(self.A @ self.Z, axis=0))
@@ -386,27 +494,34 @@ def CLSPSolveInstance(
         lb_u, ub_u        = lb_z / d, ub_z / d         # bounds on u
         # A_k: A·Z·D with the singular values below the cutoff set to zero
         try:
-            U, s, Vt          = la.svd(self.A @ self.Z * d,
-                                       full_matrices=False)
+            # empty: as in R
+            U, s, Vt          = _svd(self.A @ self.Z * d)
         except (np.linalg.LinAlgError, ValueError):
             raise self.error("Pseudoinverse estimate zhat failed: SVD did "
-                             "not converge")
+                             "not converge.")
         keep              = s > rtol(self.A) * np.max(s, initial=0.0)
         A_k               = (self.A @ self.Z * d if np.all(keep) else
                              (U[:, keep] * s[keep]) @ Vt[keep])
         self.rank         = int(np.sum(keep))
         self.sv_discarded = s[~keep]
-        u0                = Vt[keep].T @ ((U[:, keep].T @ self.b) /
-                                          s[keep].reshape(-1, 1))
+        u0                = _in_Z(self.Z, Vt[keep].T @ ((U[:, keep].T @
+                                  self.b) / s[keep].reshape(-1, 1)))
         self.zhat0        = d.reshape(-1, 1) * u0
-        # solve the bounded least-squares problem on A_k (BVLS)
+        # solve the bounded least-squares problem on A_k (BVLS); the bound
+        # tolerance tolerance·max(1, max|b| / max|A·Z|) is in the units of
+        # z (max|b| if A is of 0/1, e.g. a table) and converted to u
+        a_max             = np.max(np.abs(self.A @ self.Z), initial=0.0)
+        # A may carry units: C, b in 1e9 leave z as is
+        s_z               = max(1.0, np.max(np.abs(self.b), initial=0.0) /
+                                (a_max if a_max > 0.0 else 1.0))
         if bounded:
             (u_hat,     fixed,
              fixed_at,  s_step1,
              e_step1)            = _bvls(A_k, self.b, lb_u, ub_u,
                                          np.diag(self.Z) > 0.5,
                                          self.tolerance, self.iteration_limit,
-                                         U[:, keep])
+                                         U[:, keep],
+                                         tol_b=self.tolerance * s_z / d)
         else:
             u_hat                = u0.copy()
             fixed                = np.zeros(self.A.shape[1], dtype=bool)
@@ -417,7 +532,7 @@ def CLSPSolveInstance(
         self.zhat      = to_z(u_hat)
         self.nrmse     = (lambda residuals, sd:
                           np.linalg.norm(residuals) / np.sqrt(sd.shape[0]) /
-                          np.std(sd) if np.std(sd) > 0                    else
+                          _sd(sd) if _sd(sd) > 0                    else
                           np.inf)(self.b - self.A @ self.zhat, self.b)
         # break on convergence (NRMSE = inf in both steps if sd(b) = 0)
         self.r         = n_iter
@@ -431,7 +546,7 @@ def CLSPSolveInstance(
     self.fixed_at      = fixed_at
     if not np.all(np.isfinite(self.zhat)):
         self.zhat = np.full((self.A.shape[1], 1), np.nan, dtype=np.float64)
-        raise self.error("Pseudoinverse estimate zhat failed")
+        raise self.error("Pseudoinverse estimate zhat failed.")
 
     # (z) Final solution (if available), or set self.z = self.zhat
     if final is not None:
@@ -440,17 +555,41 @@ def CLSPSolveInstance(
     if self.final:
         # build a convex problem (p_cvx) and its solver (c_cvx) around zhat0
         A_csc = csc_matrix(A_k)
-        z_cvx = cp.Variable(A_csc.shape[1])
-        d_cvx = z_cvx - u0.flatten()                   # u = D⁻¹·z
+        # no equality rows or no unknowns: no CVXPY objects (an empty Variable
+        # is an error in CVXPY 1.8)
+        no_eq = A_k.shape[0] == 0 or A_k.shape[1] == 0
+        # scale of the unknowns u for the Step 2 tolerances and variables:
+        # ‖u_hat‖∞ of the bounded Step 1 fit (else ‖u0‖∞, else 1), so that
+        # they follow a common rescaling of A and b (also with `scale`);
+        # not the bounds (a loose bound, e.g. 1e12, says nothing about the
+        # solution) and not u0 (huge along a small singular value)
+        s_u   = next((v for v in (np.max(np.abs(u_hat), initial=0.0),
+                                  np.max(np.abs(u0),    initial=0.0))
+                      if np.isfinite(v) and v > 0.0), 1.0)
+        f_val = lambda u: float(                       # Step 2 objective
+                (1 - self.alpha) * np.sum(np.abs(u.ravel() - u0.ravel())) +
+                self.alpha       * np.sum((u.ravel() - u0.ravel()) ** 2))
+        # zhat is feasible for the program, so z must not be worse
+        f_hat = f_val(np.clip(u_hat[:, 0], lb_u, ub_u))
+        f_tol = np.sqrt(self.tolerance) * max(f_hat,
+                    self.tolerance * (s_u + s_u ** 2))
+        # v = u / s_u, of order 1 (u = D⁻¹·z)
+        z_cvx = (cp.Variable(A_csc.shape[1])
+                 if not no_eq else None)
+        d_cvx = z_cvx - u0.flatten() / s_u if not no_eq else None
         if   self.alpha == 0:                          # Lasso
-            f_obj = cp.norm1(d_cvx)
-            s_cvx = cp.ECOS
+            f_obj = cp.norm1(d_cvx) if not no_eq else None
+            # CLARABEL, not ECOS, which is inaccurate on weak columns (as
+            # rclsp)
+            s_cvx = cp.CLARABEL
         elif self.alpha == 1:                          # Ridge
-            f_obj = cp.sum_squares(d_cvx)
+            f_obj = cp.sum_squares(d_cvx) if not no_eq else None
             s_cvx = cp.OSQP
-        else:                                          # Elastic Net
-            f_obj = ((1 - self.alpha) * cp.norm1(d_cvx)      +
-                     self.alpha       * cp.sum_squares(d_cvx))
+        else:
+            # Elastic Net: the objective in u / s_u
+            f_obj = (((1 - self.alpha) * cp.norm1(d_cvx)     +
+                      self.alpha * s_u * cp.sum_squares(d_cvx))
+                     if not no_eq else None)
             s_cvx = cp.CLARABEL
         kw    = {k: v for k, v in kwargs.items()
                       if k not in {"rcond"}}
@@ -458,29 +597,67 @@ def CLSPSolveInstance(
         kw    = ({"eps_abs": 1e-10, "eps_rel": 1e-10,  # tight OSQP
                   "max_iter": 100_000} | kw if s_cvx == cp.OSQP else kw)
         s_all = [s_cvx] + ([cp.CLARABEL] if s_cvx == cp.OSQP and
-                                            "solver" not in kwargs else [])
-        i_lb  = np.flatnonzero(np.isfinite(lb_u))
-        i_ub  = np.flatnonzero(np.isfinite(ub_u))
-        b_cvx = lambda z: (([z[i_lb] >= lb_u[i_lb]] if i_lb.size else []) +
-                           ([z[i_ub] <= ub_u[i_ub]] if i_ub.size else []))
+                                            "solver" not in kwargs
+                           else [])                    # default solver
+        # bounds that no minimizer can reach are not passed to the solver:
+        # f(u) ≤ f(zhat) gives |u_j - u0_j| ≤ r_u, and a loose bound far
+        # outside u0 ± r_u (e.g. 1e12) degrades the solver's accuracy; the
+        # verification below checks all bounds
+        r_u   = min(f_hat / (1 - self.alpha)    if self.alpha < 1 else np.inf,
+                    np.sqrt(f_hat / self.alpha) if self.alpha > 0 else np.inf)
+        # with a margin
+        r_b   = 2 * r_u + np.sqrt(self.tolerance) * s_u
+        i_lb  = np.flatnonzero(np.isfinite(lb_u) & (lb_u >= u0[:, 0] - r_b))
+        i_ub  = np.flatnonzero(np.isfinite(ub_u) & (ub_u <= u0[:, 0] + r_b))
+        # in units of v = u / s_u
+        b_cvx = lambda z: (([z[i_lb] >= lb_u[i_lb] / s_u] if i_lb.size
+                            else []) +
+                           ([z[i_ub] <= ub_u[i_ub] / s_u] if i_ub.size
+                            else []))
         # (bounded) least-squares fitted vector (w) and its residual (rho)
         w        = A_k @ u_hat                         # A_k·u0 if unbounded
         s_rho    = "bvls" if bounded else "pinv"
         s_ok     = {cp.OPTIMAL, cp.OPTIMAL_INACCURATE} # accepted statuses
         self.rho = np.linalg.norm(self.b - w)
-        c_cvx    = [A_csc @ z_cvx == w.flatten()]      # residual = rho
-        p_cvx    = cp.Problem(cp.Minimize(f_obj), c_cvx + b_cvx(z_cvx))
+        n_b      = np.linalg.norm(self.b)
+        # scale of the terms of the equality rows
+        f_eq     = max(n_b, np.linalg.norm(np.abs(A_k) @
+                                       np.abs(u_hat)))
+        f_b      = (min(max(1.0, n_b), f_eq) if f_eq > 0.0 else
+                    max(1.0, n_b))                     # (b = 0 included)
+        A_v      = A_csc * s_u                         # A_k·u = A_v·v
+        # residual = rho; rows rescaled to order 1, small and large (an
+        # inaccurate solver status in 1e6)
+        c_cvx    = ([(A_v / f_b) @ z_cvx == w.flatten() / f_b]
+                    if not no_eq else [])
+        p_cvx    = (cp.Problem(cp.Minimize(f_obj), c_cvx + b_cvx(z_cvx))
+                    if not no_eq else None)
         # anchor: a feasible u0 has f_obj = 0, i.e. is optimal
-        tol_v = np.sqrt(self.tolerance) * max(1.0, np.linalg.norm(self.b))
-        tol_a = self.tolerance          * max(1.0, np.linalg.norm(self.b))
+        tol_v  = np.sqrt(self.tolerance) * s_u         # bounds (units of u)
+        tol_a  = self.tolerance          * s_u
+        # ‖A_k·z - w*‖₂ (units of b): tol·min(1,‖b‖)
+        tol_ve = np.sqrt(self.tolerance) * f_b
+        tol_ae = self.tolerance          * f_b
+        # the same error in units of u, ‖A_k⁺· (A_k·u - w*)‖₂: a small sv hides
+        # a large error
+        U_k, s_k = U[:, keep], s[keep]
+        e_sol = lambda u: float(np.linalg.norm(
+                (U_k.T @ (A_k @ u.reshape(-1, 1) - w)).ravel() /
+                s_k)) if s_k.size else 0.0
         u_c   = np.clip(u0[:, 0], lb_u, ub_u).reshape(-1, 1)
         e_b   = np.max(np.r_[lb_u - u0[:, 0], u0[:, 0] - ub_u, 0.0])
         e_w   = max(np.linalg.norm(A_k @ u0  - w),     # verify the clipped
                     np.linalg.norm(A_k @ u_c - w))     # anchor, not only u0
         retry = None
         kept  = None                                   # verified solution
-        if e_w <= tol_a and e_b <= tol_a:              # no solver is called
+        if (e_w <= tol_ae and e_b <= tol_a and         # no solver is called
+            e_sol(u_c) <= tol_a):
             kept  = (u_c, cp.OPTIMAL, "none (anchor feasible)")
+            s_all = []
+        elif no_eq:
+            # the objective is separable: the clipped anchor is the exact
+            # minimizer
+            kept  = (u_c, cp.OPTIMAL, "none (no equality rows)")
             s_all = []
         # solve and verify, else retry with CLARABEL or fall back to zhat
         for n_try, s_cvx in enumerate(s_all):
@@ -496,14 +673,27 @@ def CLSPSolveInstance(
                 if p_cvx.status not in s_ok or z_cvx.value is None:
                     reason = f"status {p_cvx.status}"
                 else:
-                    z_fin  = np.asarray(z_cvx.value, dtype=np.float64)
+                    # u = s_u·v
+                    z_fin  = s_u * np.asarray(z_cvx.value,
+                                              dtype=np.float64)
                     e_b    = np.max(np.r_[lb_u - z_fin, z_fin - ub_u, 0.0])
-                    z_fin  = np.clip(z_fin, lb_u, ub_u).reshape(-1, 1)
+                    # in the subspace of Z: an excluded u_j is free in A_k·u =
+                    # w*, and s_u·(solver noise) is not 0
+                    z_fin  = _in_Z(self.Z, np.clip(z_fin, lb_u,
+                                   ub_u).reshape(-1, 1))
                     e_w    = np.linalg.norm(A_k @ z_fin - w)
-                    reason = (None if e_w <= tol_v and e_b <= tol_v else
+                    reason = (None if e_w <= tol_ve and e_b <= tol_v else
                               f"verification failed: ‖A_k·z - w*‖₂ = "
-                              f"{e_w:.3e}, bound violation = {e_b:.3e}, "
-                              f"tol_v = {tol_v:.3e}")
+                              f"{e_w:.3e} (tol {tol_ve:.3e}), bound "
+                              f"violation = {e_b:.3e}, tol_v = {tol_v:.3e}")
+                    e_s    = e_sol(z_fin)              # in units of u
+                    if reason is None and e_s > tol_v:
+                        reason = (f"verification failed: ‖A_k⁺·(A_k·z - "
+                                  f"w*)‖₂ = {e_s:.3e} > tol_v = {tol_v:.3e}")
+                    f_fin  = f_val(z_fin)              # not worse than zhat
+                    if reason is None and f_fin > f_hat + f_tol:
+                        reason = (f"objective {f_fin:.6g} exceeds that of "
+                                  f"zhat, {f_hat:.6g}")
             except (cp.SolverError, ValueError) as e:
                 reason = f"{type(e).__name__}: {e}"
             if reason is None:
@@ -517,20 +707,24 @@ def CLSPSolveInstance(
         polish = False
         if reason is None and s_all and self.alpha == 1:
             z_fin, polish = _polish(A_k, U[:, keep], w, u0, z_fin,
-                                    lb_u, ub_u, tol_a, tol_v)
+                                    lb_u, ub_u, tol_a, tol_v, tol_ae,
+                                    f_tol)             # not worse than z_fin
         if reason is None:                             # common final check
             e_b    = np.max(np.r_[lb_u - z_fin[:, 0], z_fin[:, 0] - ub_u,
                                   0.0])
             e_w    = np.linalg.norm(A_k @ z_fin - w)
-            reason = (None if e_w <= tol_v and e_b <= tol_v else
+            e_s    = e_sol(z_fin)
+            reason = (None if (e_w <= tol_ve and e_b <= tol_v and
+                               e_s <= tol_v) else
                       f"final verification failed: ‖A_k·z - w*‖₂ = "
-                      f"{e_w:.3e}, bound violation = {e_b:.3e}, "
-                      f"tol_v = {tol_v:.3e}")
+                      f"{e_w:.3e} (tol {tol_ve:.3e}), ‖A_k⁺·(A_k·z - w*)‖₂ "
+                      f"= {e_s:.3e}, bound violation = {e_b:.3e}, tol_v = "
+                      f"{tol_v:.3e}")
         if reason is None:
             self.z     = to_z(z_fin)
             self.nrmse = (lambda residuals, sd:
                           np.linalg.norm(residuals) / np.sqrt(sd.shape[0]) /
-                          np.std(sd) if np.std(sd) > 0                else
+                          _sd(sd) if _sd(sd) > 0                else
                           np.inf)(self.b - self.A @ self.z,   self.b)
         else:
             warnings.warn(f"Step 2 failed ({reason}); falling back to zhat",
@@ -569,7 +763,7 @@ def CLSPSolveInstance(
     # (kappaC), (kappaB), (kappaA) Condition numbers
     self.kappaC            = _cond(                 self.A[:self.C_idx[0], :],
                                                     "e",       cond_tolerance)
-    self.kappaB            = _cond(self.A @ la.pinv(self.A[:self.C_idx[0], :]),
+    self.kappaB            = _cond(self.A @ _pinv(self.A[:self.C_idx[0], :]),
                                                     "e",       cond_tolerance)
     self.kappaA            = _cond(self.A,          "e",       cond_tolerance)
 
@@ -583,11 +777,11 @@ def CLSPSolveInstance(
         self.r2_partial    = (lambda residuals, sd:
                           1  -  (np.linalg.norm(residuals) ** 2            /
                           np.linalg.norm(sd - np.mean(sd)) ** 2)
-                          if np.std(sd) > 0                else
+                          if _sd(sd) > 0                else
                           np.nan)(residuals_M,  b_M)
         self.nrmse_partial = (lambda residuals, sd:
                           np.linalg.norm(residuals) / np.sqrt(sd.shape[0]) /
-                          np.std(sd) if np.std(sd) > 0                else
+                          _sd(sd) if _sd(sd) > 0                else
                           np.inf)(residuals_M,  b_M)
         del M, b_M, residuals_M
 
@@ -597,8 +791,11 @@ def CLSPSolveInstance(
                     np.linalg.norm(self.b)
                     if np.linalg.norm(self.b) > 0                else
                     np.inf)
-    self.z_lower = self.z - np.abs(self.z) * dz
-    self.z_upper = self.z + np.abs(self.z) * dz
+    # b = 0: unbounded, not NaN = 0·inf
+    dz_abs       = (np.abs(self.z) * dz if np.isfinite(dz) else
+                    np.full(self.z.shape, np.inf))
+    self.z_lower = self.z - dz_abs
+    self.z_upper = self.z + dz_abs
 
     # (x_lower), (x_upper), (y_lower), (y_upper)
     self.x_lower = self.z_lower[:self.C_idx[1]].reshape(m if m is not None
@@ -629,7 +826,7 @@ def CLSPSolve(
     This method performs a two-step estimation:
     (1) a pseudoinverse-based solution using either the Moore–Penrose or
         Bott–Duffin inverse, optionally iterated for convergence;
-    (2) a convex-programming correction using Lasso, Ridge, or Elastic Net
+    (2) a convex-programming correction using Lasso, Ridge or Elastic Net
         regularization (if enabled).
 
     Parameters
@@ -645,11 +842,11 @@ def CLSPSolve(
         Regularization parameter, a single value in [0, 1]:
         - α = 0: Lasso (L1 norm)
         - α = 1: Ridge (L2 norm)
-        - 0 < α < 1: Elastic Net
+        - 0 < α < 1: Elastic Net (its effect depends on the units of x)
         If None, α = 1: the Step 2 solution is unique and, for Z = I, the
         minimum-norm (bounded) least-squares solution. A list, tuple or
-        np.ndarray, a non-finite or an out-of-range value raises a
-        CLSPError; see `cv_alpha()` for the selection of α.
+        np.ndarray, a boolean, a non-finite or an out-of-range value
+        raises a CLSPError; see `cv_alpha()` for the selection of α.
 
     bounds : tuple, list or None, default = None
         Bounds on x, a (lo, hi) pair or a sequence of pairs. If None, the
@@ -673,11 +870,13 @@ def CLSPSolve(
     # process alpha
     if isinstance(alpha, (list, tuple, np.ndarray)):
         raise self.error("alpha must be a single value in [0, 1]; selection "
-                         "by NRMSE was removed in 5.0.0 — use cv_alpha()")
+                         "by NRMSE was removed in 5.0.0 — use cv_alpha().")
+    # not a bool (as in R)
     if alpha is not None and not (isinstance(alpha, numbers.Real) and
+                                  not isinstance(alpha, bool) and
                                   0.0 <= alpha <= 1.0):
         raise self.error(f"alpha must be a single value in [0, 1], got "
-                         f"{alpha!r}")
+                         f"{alpha!r}.")
 
     return CLSPSolveInstance(self, tolerance=tolerance, final=final,
                                    alpha=alpha,         bounds=bounds,
@@ -688,14 +887,15 @@ def _bvls(
     A:         np.ndarray,      b:               np.ndarray,
     lb:        np.ndarray,      ub:              np.ndarray,
     free:      np.ndarray,      tolerance:       float,
-    iteration_limit: int = 50,  U:               np.ndarray | None = None
+    iteration_limit: int = 50,  U:               np.ndarray | None = None,
+    tol_b:     float | None = None
 ) -> tuple:
     """
     Solve min ‖b - A·z‖₂ s.t. lb ≤ z ≤ ub (bounded-variable
     least squares, Lawson–Hanson / Stark–Parker).
 
     Each pass solves the least-squares problem on the free columns, steps
-    towards it up to the first blocking bound and releases the fixed
+    toward it up to the first blocking bound and releases the fixed
     component with the largest KKT violation. The result is verified by
     the KKT conditions. A cycle, `iteration_limit` passes or a failed
     verification switch to scipy's BVLS with a RuntimeWarning.
@@ -715,6 +915,11 @@ def _bvls(
     U : np.ndarray or None, default = None
         Orthonormal basis of the range of A (U_k), in which the free-column
         problems are solved.
+    tol_b : float, np.ndarray or None, default = None
+        Bound tolerance, a scalar or one value per component. The caller
+        passes tolerance · max(1, max|b| / max|A·Z|) (the scale of z)
+        converted to the units of u = D⁻¹·z, i.e. divided by d (unchanged
+        without `scale`); if None, tolerance · max(1, max|b|).
 
     Returns
     -------
@@ -733,8 +938,17 @@ def _bvls(
     z        = np.where(var & ~F, np.where(np.abs(lb) <= np.abs(ub), lb, ub),
                         z)                             # feasible start
     fixed_at = np.where(free & ~F, 1, 0)
-    tol_b    = tolerance * max(1.0, np.max(np.abs(b),       initial=0.0))
-    tol_g    = tolerance * max(1.0, np.max(np.abs(A.T @ b), initial=0.0))
+    tol_b    = (tolerance * max(1.0, np.max(np.abs(b), initial=0.0))
+                if tol_b is None else tol_b)           # units of u
+    s_g      = (np.linalg.norm(A) * np.linalg.norm(b) if np.any(b) else
+                np.linalg.norm(A) ** 2)                # scale of A'(Az - b)
+    tol_g    = tolerance * min(max(1.0, np.max(np.abs(A.T @ b),
+                                               initial=0.0)), s_g)
+    c_n      = np.linalg.norm(A, axis=0)               # column lengths: the
+    c_w      = np.where(c_n > 0.0, c_n / max(np.max(c_n, initial=0.0),
+                                             np.finfo(float).tiny), 1.0)
+    # gradient per unit length of column j, relative to the longest column
+    g_w      = lambda z: (A.T @ (A @ z - b)) / c_w
     e_kkt    = lambda z, g: float(np.max(np.where(~var, 0.0,
                                   np.where(z <= lb, -g,
                                   np.where(z >= ub,  g, np.abs(g)))),
@@ -745,7 +959,7 @@ def _bvls(
         # least-squares step on F, up to the first blocking bound
         while F.any():
             zs     = z.copy()
-            zs[F]  = la.pinv(U.T @ A[:, F]) @ (U.T @ (b -
+            zs[F]  = _pinv(U.T @ A[:, F]) @ (U.T @ (b -
                      A[:, ~F] @ z[~F]))
             lo     = F & (zs < lb - tol_b)
             hi     = F & (zs > ub + tol_b)
@@ -761,7 +975,8 @@ def _bvls(
             z[hit & lo], z[hit & hi] = lb[hit & lo], ub[hit & hi]
             F[hit], fixed_at[hit]    = False, n_pass
         # KKT conditions, else release the largest violation
-        g      = A.T @ (A @ z - b)
+        # a short column with a small gradient can still fit b
+        g      = g_w(z)
         kkt    = np.where(var & ~F & (z == lb), -g,
                  np.where(var & ~F & (z == ub),  g, -np.inf)) - tol_g
         if not np.any(kkt > 0):
@@ -780,7 +995,7 @@ def _bvls(
         visited.add((F.tobytes(), np.where(F, 0.0, z).tobytes()))
     else:
         F[k_rel], fixed_at[k_rel] = False, n_pass      # last feasible point
-    e_z      = e_kkt(z, A.T @ (A @ z - b))
+    e_z      = e_kkt(z, g_w(z))
 
     # scipy's BVLS on the movable components, else the last feasible point
     try:
@@ -790,7 +1005,7 @@ def _bvls(
             raise ValueError(res.message)
         z_s                       = z.copy()
         z_s[var]                  = np.clip(res.x, lb[var], ub[var])
-        e_s                       = e_kkt(z_s, A.T @ (A @ z_s - b))
+        e_s                       = e_kkt(z_s, g_w(z_s))
         if e_s > tol_g:
             raise ValueError(f"KKT error {e_s:.3e} > tol_g = {tol_g:.3e}")
         fixed                     = free & ~var
@@ -812,29 +1027,37 @@ def _polish(
     w:         np.ndarray,      u0:              np.ndarray,
     u:         np.ndarray,      lb:              np.ndarray,
     ub:        np.ndarray,      tolerance:       float,
-    tol_set:   float
+    tol_set:   float,           tol_eq:          float | None = None,
+    tol_f:     float = 0.0
 ) -> tuple:
     """
     Polish a Step 2 solution u (α = 1): fix the components within
     `tol_set` (then `tolerance`) of a finite bound and project u0 onto
     A·u = w on the free set. The result is kept if its bound violation,
-    ‖A·u - w‖₂ and the KKT sign violation are ≤ `tolerance`.
+    ‖A·u - w‖₂ and the KKT sign violation are ≤ `tolerance` and its
+    objective ‖u - u0‖₂² exceeds that of u by at most `tol_f`.
 
     Returns
     -------
     tuple
         (u, polished): the polished estimate (else u) and True/False.
     """
+    # ‖A·u - w‖₂
+    tol_eq     = tolerance if tol_eq is None else tol_eq
     u_s, u0, w = u.ravel(), u0.ravel(), w.ravel()
+    # not worse than u
+    f_max      = float(np.sum((u_s - u0) ** 2)) + tol_f
     B          = U.T @ A                               # A in the U_k basis
     for tol_s in (tol_set, tolerance):
-        # active set and the projection on F
+        # active set and the projection on F; a near-null direction of
+        # B[:, F] (e.g. two almost equal columns) can move u_F far along it,
+        # so the objective is checked as well
         at_lb  = np.isfinite(lb) & (u_s - lb <= tol_s)
         at_ub  = np.isfinite(ub) & (ub - u_s <= tol_s) & ~at_lb
         F      = ~(at_lb | at_ub)                      # free set
         I      = ~F & (lb < ub)                        # sign conditions
         u_p    = np.where(at_lb, lb, np.where(at_ub, ub, u_s))
-        U_F, s_F, Vt_F = la.svd(B[:, F], full_matrices=False)
+        U_F, s_F, Vt_F = _svd(B[:, F])                 # F may be empty
         k_F    = s_F > (max(B[:, F].shape) * np.finfo(float).eps *
                         np.max(s_F, initial=0.0))      # cutoff of la.pinv
         P_inv  = (Vt_F[k_F].T / s_F[k_F]) @ U_F[:, k_F].T
@@ -842,11 +1065,12 @@ def _polish(
                                   B[:, F] @ u0[F])
         u_c    = np.clip(u_p, lb, ub)                  # verify the clipped
         if (np.max(np.r_[lb - u_p, u_p - ub, 0.0]) > tolerance or
-            np.linalg.norm(A @ u_c - w)            > tolerance):
+            np.linalg.norm(A @ u_c - w)            > tol_eq or
+            np.sum((u_c - u0) ** 2)                > f_max):
             continue
         # bound multipliers μ = h - G·t ≥ 0 (t: free equality multipliers)
         y      = P_inv.T @ (u_p[F] - u0[F])            # u_F - u0_F = Pᵀ·y
-        N      = la.null_space(U_F[:, k_F].T)          # B_Fᵀ·N = 0
+        N      = _null_space(U_F[:, k_F].T)            # B_Fᵀ·N = 0
         s      = np.where(at_lb, 1.0, -1.0)[I]
         h      = s * (u_p - u0 - B.T @ y)[I]
         G      = s.reshape(-1, 1) * (B[:, I].T @ N)
@@ -860,6 +1084,84 @@ def _polish(
         if np.max(np.r_[G @ t - h, 0.0]) <= tolerance:
             return u_c.reshape(-1, 1), True
     return u, False
+
+def _in_Z(
+    Z:         np.ndarray,      u:               np.ndarray
+) -> np.ndarray:
+    """
+    Project u onto the subspace of Z: the coordinates with Z_jj ≤ 0.5 of a
+    diagonal (0/1) Z are set to exactly 0 (the mask of Step 1), else Z·u.
+    A·Z·(Z·u) = A·Z·u, so the fit is unchanged.
+
+    Returns
+    -------
+    np.ndarray
+        The projected u, of the shape of u.
+    """
+    if not np.any(Z - np.diag(np.diag(Z))):            # diagonal: a 0/1 mask
+        return np.where((np.diag(Z) > 0.5).reshape((-1,) + (1,) *
+                                                   (u.ndim - 1)), u, 0.0)
+    return Z @ u
+
+def _svd(
+    x:         np.ndarray
+) -> tuple:
+    """
+    Thin SVD of `x` (scipy.linalg.svd), also of an empty matrix, for which
+    the LAPACK driver of older SciPy versions (e.g. 1.13) fails.
+
+    Returns
+    -------
+    tuple
+        (U, s, Vt) of the shapes (m, k), (k,) and (k, n), k = min(m, n).
+    """
+    if  x.size == 0:                                   # (m, 0) or (0, n)
+        return (np.zeros((x.shape[0], 0)), np.zeros(0),
+                np.zeros((0, x.shape[1])))
+    return la.svd(x, full_matrices=False)
+
+def _sd(
+    x:         np.ndarray
+) -> float:
+    """
+    Population standard deviation of `x` (np.std), 0 for an empty `x`, for
+    which np.std returns NaN with RuntimeWarnings (an empty design: NRMSE
+    = inf, R² = NaN, as in rclsp).
+
+    Returns
+    -------
+    float
+        The standard deviation.
+    """
+    return float(np.std(x)) if np.size(x) else 0.0
+
+def _pinv(
+    x:         np.ndarray
+) -> np.ndarray:
+    """
+    Moore–Penrose pseudoinverse of `x` with the cutoff of scipy.linalg.pinv,
+    also of an empty matrix (see `_svd`).
+
+    Returns
+    -------
+    np.ndarray
+        The pseudoinverse, of the shape of `x` transposed.
+    """
+    return la.pinv(x) if x.size else np.zeros(x.shape[::-1])
+
+def _null_space(
+    x:         np.ndarray
+) -> np.ndarray:
+    """
+    Orthonormal basis of the null space of `x` (scipy.linalg.null_space),
+    also of an empty matrix (see `_svd`): the identity for a (0, n) `x`.
+
+    Returns
+    -------
+    np.ndarray
+        The basis, n rows.
+    """
+    return la.null_space(x) if x.size else np.eye(x.shape[1])
 
 def _cond(
     x:         np.ndarray = np.empty((0, 0), dtype=np.float64),

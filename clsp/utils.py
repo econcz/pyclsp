@@ -1,5 +1,6 @@
 import warnings
 import copy
+import datetime
 import numbers
 import numpy       as np
 import scipy.stats as stats
@@ -44,16 +45,25 @@ def CLSPCanonicalForm(
         constraints in M. Required only when r > 1. Encodes the sign pattern
         of residuals from the previous iteration and is used to construct the
         [C | S; M | Q] canonical form. Defaults to a conformable zero matrix
-        on the first iteration.
+        on the first iteration. Must have as many rows as M (else a
+        CLSPError).
 
     b : np.ndarray or None
-        Right-hand side vector. Must have as many rows as A. Required.
+        Right-hand side vector. Must have as many rows as A. Required. b
+        and the blocks C, S, M and Q must be finite; this and the number of
+        rows are checked here, also if canonize() is called directly (else
+        a CLSPError).
 
     m, p : int or None
-        Dimensions of X ∈ ℝ^{m×p}, relevant for allocation problems ('ap').
+        Dimensions of X ∈ ℝ^{m×p}, relevant for allocation problems ('ap');
+        positive whole numbers (whole floats such as 2.0 are accepted). In
+        other problems, they only set the shape of x: m·p (or m or p alone,
+        a divisor) must match the number of columns of C and M (else a
+        CLSPError).
 
     i, j : int, default = 1
-        Grouping sizes for row and column sum constraints in AP problems.
+        Grouping sizes for row and column sum constraints in AP problems;
+        positive whole numbers that divide m and p.
 
     zero_diagonal : bool, default = False
         If True, adds soft model rows x_kk = 0 for the diagonal of X in AP
@@ -86,10 +96,14 @@ def CLSPCanonicalForm(
     Raises
     ------
     CLSPError
-        If the design matrix A or right-hand side b is malformed, inconsistent,
-        or incompatible with the structural assumptions of the problem.
+        If the design matrix A or right-hand side b is malformed, inconsistent
+        (e.g. b without one entry per row of A), not finite (NaN or inf in C,
+        S, M, Q or b), or incompatible with the structural assumptions of the
+        problem.
     """
     # (spec) Inputs of the fit specification
+    if not isinstance(problem, str):                   # also if called
+        raise self.error("problem must be a string.")  # directly
     spec   = copy.deepcopy({"problem": problem, "C": C, "S": S, "M": M,
                             "m": m, "p": p, "i": i, "j": j,
                             "zero_diagonal": zero_diagonal})
@@ -97,24 +111,27 @@ def CLSPCanonicalForm(
     # (b) Ensure the right-hand side is defined and set `self.b`
     if b is None:
         raise self.error("Right-hand side vector b must be provided.")
-    self.b = b.astype(np.float64).reshape(-1, 1)
+    self.b = _numeric(b, "b", self.error, 1).reshape(-1, 1)
 
     if  C is not None:
-        C = C.astype(np.float64)
+        C = _numeric(C, "C", self.error, row=True)     # a scalar: 1 × 1
     if  S is not None:
-        S = S.astype(np.float64)
+        S = _numeric(S, "S", self.error)
     if  M is not None:
-        M = M.astype(np.float64)
+        M = _numeric(M, "M", self.error, row=True)
     if  Q is not None:
-        Q = Q.astype(np.float64)
+        Q = _numeric(Q, "Q", self.error)
     # (A) Option 1. AP (TM) problems with an optional zero diagonal
     if 'ap' in problem.lower() or 'tm' in problem.lower():
         if m is None or p is None:
             raise self.error("Both m and p must be specified.")
+        m, p, i, j = (_whole(v, n, self.error)         # whole numbers ≥ 1
+                      for v, n in ((m, "m"), (p, "p"), (i, "i"), (j, "j")))
+        spec.update({"m": m, "p": p, "i": i, "j": j})  # as int
         if m % i != 0:
-            raise self.error(f"m = {m} must be divisible by i = {i}")
+            raise self.error(f"m = {m} must be divisible by i = {i}.")
         if p % j != 0:
-            raise self.error(f"p = {p} must be divisible by j = {j}")
+            raise self.error(f"p = {p} must be divisible by j = {j}.")
         # construct the C block using Kronecker product
         row_groups = np.kron(np.kron(np.eye(m // i), np.ones((1, i))),
                              np.ones((1, p)))
@@ -122,7 +139,7 @@ def CLSPCanonicalForm(
                                                       np.ones((1, j))))
         if C is not None:
             if C.shape[1] != row_groups.shape[1]:
-                raise self.error(f"C must have {row_groups.shape[1]} columns")
+                raise self.error(f"C must have {row_groups.shape[1]} columns.")
         C =     (np.vstack([row_groups, col_groups, C]) if C is not None
             else np.vstack([row_groups, col_groups]))
         # append an optional identity matrix to M, keep all rows (each one
@@ -157,16 +174,36 @@ def CLSPCanonicalForm(
     Q     = Q          if Q is not None else np.zeros((M.shape[0], 0))
     if C.shape[0] != S.shape[0]:
         raise self.error(f"C and S must have the same number of rows: "
-                         f"{C.shape[0]} vs {S.shape[0]}")
+                         f"{C.shape[0]} vs {S.shape[0]}.")
     if C.shape[1] != M.shape[1]:
         raise self.error(f"C and M must have the same number of columns: "
-                         f"{C.shape[1]} vs {M.shape[1]}")
+                         f"{C.shape[1]} vs {M.shape[1]}.")
+    if M.shape[0] != Q.shape[0]:                       # also Q without M
+        raise self.error(f"M and Q must have the same number of rows: "
+                         f"{M.shape[0]} vs {Q.shape[0]}.")
+    # (spec) m, p of other problems only shape x: m·p = number of columns
+    if not ('ap' in problem.lower() or 'tm' in problem.lower()):
+        m, p = (None if v is None else _whole(v, n, self.error)
+                for v, n in ((m, "m"), (p, "p")))      # whole numbers ≥ 1
+        n_mp = (m or 1) * (p or 1)
+        if n_col % n_mp or (m is not None and p is not None and
+                            n_mp != n_col):
+            raise self.error(f"m = {m} and p = {p} do not match the "
+                             f"{n_col} columns of C and M (x is m × p).")
+        spec.update({"m": m, "p": p})                  # as int
 
     # (A) Pad C and Q with zeros and set `self.A`, `self.C_idx`, `self.S_idx`
-    self.A     = np.vstack([
+    A          = np.vstack([
         np.hstack([C, S, np.zeros((C.shape[0], Q.shape[1]))]),
         np.hstack([M,    np.zeros((M.shape[0], S.shape[1])),   Q])
     ])
+    if A.shape[0] != self.b.shape[0]:                  # checked here, also
+        raise self.error(f"The matrix A and vector b must have the same "
+                         f"number of rows: A has {A.shape[0]}, but b has "
+                         f"{self.b.shape[0]}.")        # if called directly
+    if not (np.all(np.isfinite(A)) and np.all(np.isfinite(self.b))):
+        raise self.error("C, S, M, Q and b must be finite (no NaN or inf).")
+    self.A     = A
     self.C_idx = C.shape
     self.S_idx = (C.shape[1], C.shape[1] + S.shape[1])
 
@@ -204,6 +241,7 @@ def CLSPCorrelogram(
 
     threshold : float, default = 0
         If positive, limits the output to constraints with RMSA_i ≥ threshold.
+        A finite real number (else a CLSPError).
 
     Returns
     -------
@@ -220,18 +258,43 @@ def CLSPCorrelogram(
             "rmsa_dz"      : list of Δ‖z‖_2 after deleting row i,
             "rmsa_dx"      : list of Δ‖x‖_F|2 after deleting row i
         }
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from clsp import CLSP
+    >>> # AP (TM) 3 x 3 with known totals and five noisy known cells, x >= 0
+    >>> X     = np.array([[2, 1, 1], [0, 3, 2], [1, 2, 3]], dtype=float)
+    >>> cells = [0, 2, 4, 6, 8]
+    >>> b     = np.r_[X.sum(axis=1), X.sum(axis=0),
+    ...               X.ravel()[cells] + [0.2, -0.1, 0.1, 0.0, -0.2]]
+    >>> model = CLSP().solve(problem="ap", m=3, p=3, M=np.eye(9)[cells], b=b,
+    ...                      bounds=(0, None))
+    >>> cr    = model.corr()                       # one refit per constraint row
+    >>> print(np.round(cr["rmsa_i"], 4), round(float(model.rmsa), 4))
+    [0.2582 0.2582 0.2582 0.2582 0.2582 0.2582] 0.2582
     """
+    if self.A_base is None or self.z is None:
+        raise self.error("corr() requires a fitted model.")
+    reset = _flag(reset, "reset", self.error)
+    # NaN would select no row; strings and complex numbers are unordered
+    if (isinstance(threshold, (bool, np.bool_))  or
+        not isinstance(threshold, numbers.Real) or
+        not _finite(threshold)):
+        raise self.error("threshold must be a finite number.")
     # (RMSA) Total RMSA
     if self.rmsa        is None          or reset:
         k                        = self.C_idx[0]
         p                        = self.C_idx[1]
         C_canon                  = self.A[:k]
         norms                    = np.linalg.norm(C_canon, axis=1)
+        # no pair of rows (as rclsp, no warning)
         self.rmsa                = (lambda C:     np.sqrt(np.sum([(np.dot(
                                            C[i] / norms[i], C[j] / norms[j])
                                     ) ** 2 for i  in range(0,     k - 1)
                                            for j  in range(i + 1, k    )
-                                   ]) * 2 / k / (k - 1)))(C_canon)
+                                   ]) * 2 / k / (k - 1)))(C_canon) if k > 1 \
+                                   else np.nan
 
     # (RMSA) Constraint-wise RMSA, changes in condition numbers, and GoF
     if len(self.rmsa_i) != self.C_idx[0] or reset:
@@ -358,16 +421,40 @@ def CLSPTTest(
         The p-values are nan, with a RuntimeWarning, if an NRMSE is not
         finite (sd(b) = 0) or the null sample has zero variance. Failed
         refits are reported by a RuntimeWarning.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from clsp import CLSP
+    >>> X     = np.array([[2, 1, 1], [0, 3, 2], [1, 2, 3]], dtype=float)
+    >>> cells = [0, 2, 4, 6, 8]
+    >>> b     = np.r_[X.sum(axis=1), X.sum(axis=0),
+    ...               X.ravel()[cells] + [0.2, -0.1, 0.1, 0.0, -0.2]]
+    >>> model = CLSP().solve(problem="ap", m=3, p=3, M=np.eye(9)[cells], b=b,
+    ...                      bounds=(0, None))
+    >>> res   = model.ttest(sample_size=30, seed=1, partial=True)   # bootstrap
+    >>> print({k: round(float(v), 4) for k, v in res.items()})
+    {'p_one_left': 0.0809, 'p_one_right': 0.9191, 'p_two_sided': 0.1618, 'nrmse': 0.086, 'mean_null': 0.0875, 'std_null': 0.0058, 'failures': 0.0}
     """
     # Set the seed, RNG configuration, and distribution
-    if not isinstance(sample_size, numbers.Integral) or sample_size < 2:
+    if self.A_base is None or self.z is None:
+        raise self.error("ttest() requires a fitted model.")
+    # as in rclsp
+    if (not isinstance(sample_size, numbers.Integral) or
+        isinstance(sample_size, bool) or
+        not 2 <= sample_size <= np.iinfo(np.int32).max):
         raise self.error(f"sample_size must be an integer ≥ 2, got "
-                         f"{sample_size!r}")
+                         f"{sample_size!r}.")
+    reset, partial, simulate = (_flag(v, n, self.error) for v, n in
+                                ((reset, "reset"), (partial, "partial"),
+                                 (simulate, "simulate")))
     if seed is not None:
-        self.seed = seed
+        self.seed = _seed(seed, self.error)
         self.rng  = np.random.default_rng(self.seed)
     if distribution is None:
         distribution = 'normal'
+    if not isinstance(distribution, str):
+        raise self.error(f"Unsupported distribution: {distribution!r}.")
     dist_fn = {
         'normal' : lambda n: self.rng.normal(loc=0,  scale=1, size=(n, 1)),
         'uniform': lambda n: self.rng.uniform(-1, 1, size=(n, 1)),
@@ -438,7 +525,7 @@ def CLSPTTest(
     finite     = bool(np.all(np.isfinite(nrmse_null)))
     mean_null  = np.mean(nrmse_null)         if finite else np.nan
     std_null   = np.std(nrmse_null, ddof=1)  if finite else np.nan
-    if not (finite and np.isfinite(nrmse)):
+    if  not (finite and np.isfinite(nrmse)):
         warnings.warn("The NRMSE is not finite (sd(b) = 0); p-values are "
                       "undefined (nan).", RuntimeWarning)
         p_left  = p_right = p_two = np.nan
@@ -482,12 +569,16 @@ def CLSPCVAlpha(
     if there are no M rows, fewer M rows than folds, `final` is False, no
     bounds or slack signs are active and Z is diagonal, all α give the same
     mean RMSE, or fewer than two α are valid (best = nan if α = 1 is
-    invalid). Ties are resolved in favour of α = 1.
+    invalid). Ties are resolved in favor of α = 1.
 
     Parameters
     ----------
     alphas : tuple or list, default = (0, 0.25, 0.5, 0.75, 1)
-        Candidate values of α in [0, 1].
+        Candidate values of α in [0, 1], a flat sequence (a tuple, a list
+        or a 1D np.ndarray); nested sequences, arrays of other dimensions
+        and booleans raise a CLSPError (as in rclsp). The candidates
+        between 0 and 1 are comparable only for the units of the fitted
+        data (their effect depends on the units of x).
 
     folds : int, default = 5
         Number of folds (≥ 2).
@@ -518,20 +609,45 @@ def CLSPCVAlpha(
                              'retry', 'valid'} (retry: reason of a
                              CLARABEL retry or None)
         }
+
+    Examples
+    --------
+    >>> import warnings
+    >>> import numpy as np
+    >>> from clsp import CLSP
+    >>> X     = np.array([[2, 1, 1], [0, 3, 2], [1, 2, 3]], dtype=float)
+    >>> cells = [0, 2, 4, 6, 8]
+    >>> b     = np.r_[X.sum(axis=1), X.sum(axis=0),
+    ...               X.ravel()[cells] + [0.2, -0.1, 0.1, 0.0, -0.2]]
+    >>> model = CLSP().solve(problem="ap", m=3, p=3, M=np.eye(9)[cells], b=b,
+    ...                      bounds=(0, None))
+    >>> with warnings.catch_warnings():
+    ...     warnings.simplefilter("ignore", RuntimeWarning)   # "not informative"
+    ...     res = model.cv_alpha(folds=2, seed=1)
+    >>> print(res["best"], res["informative"], "-", res["reason"])
+    1.0 False - all α give the same predictions
     """
     # Set the seed, RNG configuration, and candidates
     if self.A_base is None or self.z is None:
         raise self.error("cv_alpha() requires a fitted model.")
-    if (not isinstance(alphas, (list, tuple, np.ndarray))   or
-        np.size(alphas) == 0                                or
-        not all(isinstance(a, numbers.Real) and 0.0 <= a <= 1.0
-                for a in np.ravel(alphas))):
+    try:                                               # ragged: ValueError
+        # alphas: a flat sequence of numbers in [0, 1], not of bools (as in R)
+        valid = (isinstance(alphas, (list, tuple, np.ndarray))  and
+                 np.ndim(alphas) == 1 and np.size(alphas) > 0  and
+                 all(isinstance(a, numbers.Real)               and
+                     not isinstance(a, (bool, np.bool_))       and
+                     0.0 <= a <= 1.0 for a in alphas))
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
         raise self.error(f"alphas must be a sequence of values in [0, 1], "
-                         f"got {alphas!r}")
-    if not isinstance(folds, numbers.Integral) or folds < 2:
-        raise self.error(f"folds must be an integer ≥ 2, got {folds!r}")
+                         f"got {alphas!r}.")
+    if (not isinstance(folds, numbers.Integral) or isinstance(folds, bool)
+        or not 2 <= folds <= np.iinfo(np.int32).max):  # as in rclsp
+        raise self.error(f"folds must be an integer ≥ 2, got {folds!r}.")
+    refit   = _flag(refit, "refit", self.error)
     if seed is not None:
-        self.seed = seed
+        self.seed = _seed(seed, self.error)
         self.rng  = np.random.default_rng(self.seed)
     alphas  = [float(a) for a in np.ravel(alphas)]
     k, n    = self.C_idx
@@ -549,7 +665,8 @@ def CLSPCVAlpha(
                None)
 
     # (cv_alpha_result) RMSE of the held-out M rows for each fold and α
-    rmse    = np.full((len(alphas), folds), np.nan)
+    # folds ≤ l if refitted
+    rmse    = np.full((len(alphas), min(folds, max(l, 1))), np.nan)
     valid   = np.ones(len(alphas), dtype=bool)
     fails   = []
     fits    = []                                       # solver log
@@ -597,16 +714,18 @@ def CLSPCVAlpha(
                       RuntimeWarning)
     if reason is None and np.sum(valid) < 2:
         reason = "no valid α" if not np.any(valid) else "one valid α"
+    # scale of b_M: ties also if RMSE = 0
+    s_b     = np.sqrt(np.mean(self.b[k:] ** 2))
+    tie     = lambda v: self.tolerance * max(abs(v), s_b)
     if reason is None and (np.nanmax(np.abs(mean - mean[i_one])) <=
-                           self.tolerance * abs(mean[i_one])):
+                           tie(mean[i_one])):
         reason = "all α give the same predictions"
     best    = (np.nan                if reason is not None and
                                         (not np.any(valid) or 1.0 in
                                          [v["alpha"] for v in fails])  else
                1.0                   if reason is not None             else
                alphas[i_one]         if mean[i_one] <= np.nanmin(mean) +
-                                        self.tolerance *
-                                        abs(np.nanmin(mean))           else
+                                        tie(np.nanmin(mean))           else
                alphas[int(np.nanargmin(mean))])
     if reason is not None:
         warnings.warn(f"cv_alpha() is not informative ({reason}); "
@@ -637,15 +756,24 @@ def CLSPSummary(
     Parameters
     ----------
     display : bool, default = False
-        If True, prints the summary instead of returning a dictionary.
+        If True, prints the summary instead of returning a dictionary
+        (True, False, 0 or 1, else a CLSPError).
     """
+    display = _flag(display, "display", self.error)    # "no" is truthy
+
     # Define an ancillary np.ndarray summarizing function
     def _summary(a):
         if  a is None or len(np.atleast_1d(a)) == 0 or np.all(np.isnan(a)):
             return dict(min=np.nan, max=np.nan, mean=np.nan, sd=np.nan)
         v = np.asarray(a, dtype=float)
-        return dict( min=np.nanmin(v), max=np.nanmax(v),
-                    mean=np.nanmean(v), sd=np.nanstd(v, ddof=1))
+        # ±inf (an empty design) or a single value: sd NaN (as in rclsp, no
+        # warning)
+        with np.errstate(invalid="ignore"):
+            return dict( min=np.nanmin(v), max=np.nanmax(v),
+                        mean=np.nanmean(v),
+                          sd=np.nanstd(v, ddof=1)
+                             if np.sum(~np.isnan(v)) > 1 else
+                             np.nan)
     summary                     = {k: v for k, v in self.__dict__.items()
                                    if k not in {"A", "C_idx", "S_idx", "b",
                                                 "A_base", "spec",
@@ -774,3 +902,137 @@ def _refit_failure(
             f"final: {status['final']}"
             if str(status["final"]).startswith("fallback")          else
             None)
+
+def _numeric(x, name, error, ndim=2, row=False):
+    """
+    Return `x` (array_like: an array, a list or a tuple) as a float64 array
+    with at most `ndim` dimensions; otherwise raise error(...) for a
+    non-numeric or ragged input or for too many dimensions. A matrix
+    (ndim = 2) given as a scalar is read as 1 × 1 if `row` (C, M); a
+    vector is rejected, since it could be a row or a column (rclsp reads
+    a vector C as a column). Masked entries (np.ma) and dates or times
+    (datetime64, timedelta64, datetime) are rejected as well, also inside
+    lists, tuples and object arrays (see `_leaves`): np.asarray() would use
+    the hidden values and the days or seconds since 1970; so is a list or
+    object array that contains itself. A failure of a conversion method of
+    `x` (e.g. __array__) raises error(...) from it.
+    """
+    try:
+        _leaves(x, name, error)                        # at any depth
+        # a date or time would give numbers in the units of its storage
+        if np.asarray(x).dtype.kind in "mM":
+            raise error(f"{name} must be numeric, not a date or time "
+                        f"(convert it to numbers explicitly).")
+        # a complex number would drop the imaginary part
+        if np.iscomplexobj(x):
+            raise error(f"{name} must be real, not complex.")
+        a = np.asarray(x, dtype=np.float64)
+    except error:
+        raise
+    except (TypeError, ValueError, OverflowError):
+        raise error(f"{name} must be a numeric array (not ragged) of "
+                    f"finite floating-point values.")
+    except Exception as e:
+        # e.g. a RuntimeError of its __array__
+        raise error(f"{name} could not be converted to a numeric array "
+                    f"({type(e).__name__}: {e}).") from e
+    if  a.ndim > ndim and not (ndim == 1 and a.size == max(a.shape,
+                                                           default=0)):
+        raise error(f"{name} must have at most {ndim} "
+                    f"dimension{'s' if ndim > 1 else ''}, got {a.ndim}.")
+    if  ndim == 2 and a.ndim < 2:
+        if not (row and a.ndim == 0):
+            raise error(f"{name} must be a 2-D array.")
+        a = a.reshape(1, 1)                            # a scalar: 1 × 1
+    return a
+
+def _leaves(x, name, error):
+    """
+    Raise error(...) for a masked entry (np.ma) or a date or time
+    (datetime64, timedelta64, datetime.date, .time, .timedelta) at any
+    depth of `x`: in lists, tuples and object arrays, whose entries
+    np.asarray() converts one by one ([np.ma.array([99, 2], mask=[1, 0])]
+    gave 99, a datetime64 its days since 1970). Arrays of a numeric dtype
+    are not walked. A list or object array that contains itself (bad = [];
+    bad.append(bad)) raises error(...) as well; it was walked forever. A
+    container repeated without a cycle ([a, a]) is walked once.
+    """
+    when  = (np.datetime64, np.timedelta64, datetime.date, datetime.time,
+             datetime.timedelta)
+    stack = [(x, False)]
+    # ids of the open and the walked containers
+    path  = set()
+    seen  = set()
+    while stack:
+        v, leave = stack.pop()
+        # all its entries are walked
+        if  leave:
+            path.discard(id(v))
+            continue
+        if  v is np.ma.masked or (isinstance(v, np.ndarray) and
+                                  np.ma.is_masked(v)):
+            raise error(f"{name} must not contain masked (missing) values.")
+        if  isinstance(v, when) or (isinstance(v, np.ndarray) and
+                                    v.dtype.kind in "mM"):
+            raise error(f"{name} must be numeric, not a date or time "
+                        f"(convert it to numbers explicitly).")
+        if  isinstance(v, np.ndarray) and v.dtype == object:
+            items = v.ravel().tolist()                 # entries, not rows
+        elif isinstance(v, (list, tuple)):
+            items = v
+        else:
+            continue
+        if  id(v) in path:                             # inside itself
+            raise error(f"{name} must not contain itself (a cyclic list "
+                        f"or array).")
+        if  id(v) not in seen:                         # [a, a]: walk a once
+            path.add(id(v))
+            seen.add(id(v))
+            stack.append((v, True))
+            stack.extend((e, False) for e in items)
+
+def _flag(x, name, error, none_ok=False):
+    """
+    Return `x` as a bool if it is True, False (also NumPy booleans and the
+    integers 0 and 1) or, if `none_ok`, None; otherwise raise
+    error(f"{name} must be True or False."). A string such as "no" is not
+    a flag (it would be truthy in Python but FALSE for isTRUE() in R).
+    """
+    if  none_ok and x is None:
+        return None
+    if  (isinstance(x, (bool, np.bool_)) or
+         (isinstance(x, numbers.Integral) and x in (0, 1))):
+        return bool(x)
+    raise error(f"{name} must be {'None, ' if none_ok else ''}True or False.")
+
+def _seed(x, error):
+    """
+    Return `x` if it is None or a non-negative whole number (a seed of
+    numpy.random.default_rng); otherwise raise error(...).
+    """
+    if  x is None or (isinstance(x, numbers.Integral) and
+                      not isinstance(x, (bool, np.bool_)) and x >= 0):
+        return x
+    raise error(f"seed must be None or a non-negative integer, got {x!r}.")
+
+def _whole(x, name, error):
+    """
+    Return `x` as an int if it is a scalar, finite, positive whole number;
+    otherwise raise error(f"{name} must be a positive whole number.").
+    """
+    if  (isinstance(x, (bool, np.bool_)) or
+         not isinstance(x, numbers.Real) or
+         not _finite(x) or x < 1 or x != int(x)):
+        raise error(f"{name} must be a positive whole number.")
+    return int(x)
+
+def _finite(x):
+    """
+    Return True if the real scalar `x` is a finite float64 value; False for
+    NaN, inf and integers too large for a float (e.g. 10**400, for which
+    np.isfinite raises a TypeError).
+    """
+    try:
+        return bool(np.isfinite(float(x)))
+    except (TypeError, ValueError, OverflowError):
+        return False
