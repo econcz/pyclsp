@@ -74,6 +74,10 @@ class CLSP:
         self.iteration_limit : int
             Maximum number of iterations allowed in the refinement loop.
 
+        self.cond_tolerance : float or None
+            Relative cutoff of the condition numbers as supplied to
+            `solve()` (None = the default); reused by the refits of `corr()`.
+
         self.bounds : tuple, list or None
             Bounds on x as supplied: None, a (lo, hi) pair, or a sequence
             of (lo, hi) pairs (None = unbounded side).
@@ -301,6 +305,7 @@ class CLSP:
         self.b              : np.ndarray | None = None  # right-hand side
         self.Z              : np.ndarray | None = None  # B-D subspace matrix
         self.rcond          : float      | bool = False # regularization
+        self.cond_tolerance : float      | None = None  # cutoff of kappa
         self.tolerance      : float = float(np.sqrt(np.finfo(float).eps))
         self.iteration_limit: int               = 50    # limit  of iterations
         self.bounds         : tuple | list | None                              \

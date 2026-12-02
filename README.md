@@ -24,6 +24,7 @@ The method is described in Bolotov (2025), see [Bibliography](#bibliography). Ch
 - [User Reference](#user-reference): [`CLSP`](#the-clsp-class), [`solve()`](#solver-method-solve), [`corr()`](#correlogram-method-corr), [`ttest()`](#t-test-method-ttest), [`cv_alpha()`](#cross-validation-method-cv_alpha), [`summary()`](#summary-method-summarize-or-summary)
 - [Warnings and Troubleshooting](#warnings-and-troubleshooting)
 - [Limitations](#limitations)
+- [What's New in 5.0.1](#whats-new-in-501)
 - [What's New in 5.0.0](#whats-new-in-500)
 - [Citing](#citing)
 - [Acknowledgements](#acknowledgements) · [Bibliography](#bibliography) · [License](#license)
@@ -107,7 +108,7 @@ A_k   = U_k Σ_k V_kᵀ    (SVD of A·Z, singular values σ ≤ rcond·σ_max se
 zhat0 = A_k⁺ b
 ```
 
-One numerical-rank policy is used throughout: `A`_k, i.e. `A`·`Z` with the singular values σ ≤ `rcond`·σ_max set to zero (computed from one SVD), replaces `A`·`Z` in the Step 1 estimate, in the bounded least-squares problem (including its reduced free-column problems) and its KKT check, in the target w* and ρ, and in the Step 2 constraint. No second cutoff is applied anywhere: a direction kept in `A`_k is kept in every reduced problem of the bounded first step. The default cutoff (`rcond=False`) is sqrt(max(`A`.shape)·eps), which reproduces the effective cutoff of the normal-equations form and is robust to the structural rank deficiency of AP (TM) problems; `rcond=True` uses `tolerance`, and a float is used as given. The effective rank is reported in `self.rank` and the discarded singular values in `self.sv_discarded` (empty if none). zhat0 equals the Bott–Duffin form (`Z`·`A`ᵀ`A`·`Z`)⁺`Z`·`A`ᵀ`b` with the same cutoff but does not square the condition number of `A`·`Z`. For `Z` = I, zhat0 is the minimum-norm least-squares solution of `A`_k z = `b`, which is that of `A`z = `b` when no singular value is discarded.
+One numerical-rank policy is used throughout: `A`_k, i.e. `A`·`Z` with the singular values σ ≤ `rcond`·σ_max set to zero (computed from one SVD), replaces `A`·`Z` in the Step 1 estimate, in the bounded least-squares problem (including its reduced free-column problems) and its KKT check, in the target w* and ρ, and in the Step 2 constraint. No second cutoff is applied anywhere: a direction kept in `A`_k is kept in every reduced problem of the bounded first step. The default cutoff (`rcond=False`) is sqrt(max(`A`.shape)·eps), which reproduces the effective cutoff of the normal-equations form and is robust to the structural rank deficiency of AP (TM) problems; `rcond=True` uses `tolerance`, and a float is used as given. The effective rank is reported in `self.rank` and the discarded singular values in `self.sv_discarded` (empty if none). zhat0 equals the Bott–Duffin form (`Z`·`A`ᵀ`A`·`Z`)⁺`Z`·`A`ᵀ`b` with the cutoff squared on its eigenvalues (a cutoff τ on the singular values of `A`·`Z` is τ² on the eigenvalues of the Gram matrix `Z`·`A`ᵀ`A`·`Z`; the same numeric cutoff on the eigenvalues discards more: for `A` = diag(1, 10⁻⁵), `b` = (1, 1) and τ = 10⁻⁸, the SVD gives (1, 10⁵), whereas 10⁻⁸ on the eigenvalues gives (1, 0)), but does not square the condition number of `A`·`Z`. For `Z` = I, zhat0 is the minimum-norm least-squares solution of `A`_k z = `b`, which is that of `A`z = `b` when no singular value is discarded.
 
 A discarded singular value is treated as an exact zero: for example, with `A` = diag(1, 10⁻⁹) and `b` = (1, 2), the default cutoff gives x = (1, 0) and ρ = 2, although (1, 2·10⁹) fits `b` exactly. Unbounded variables (`bounds=(None, None)`) are the same problem as no bounds and give identical results.
 
@@ -122,11 +123,11 @@ min ‖b − A_k z‖₂   subject to   lb ≤ z ≤ ub   (z restricted to the c
 by bounded-variable least squares (the Lawson–Hanson active-set method in the bounded form of Stark and Parker). The iterates are always feasible:
 
 1. Start from a feasible point: a variable with an infinite side, or with 0 inside its bounds, is free at the point of [lb, ub] nearest to 0; any other variable is fixed at the bound nearest to 0 (a variable with lo = hi is fixed throughout).
-2. Solve the least-squares problem on the free columns F with the fixed values v moved to the right-hand side, z_F = (U_kᵀ`A`_k,F)⁺ U_kᵀ(`b` − `A`_k,B v), i.e. on the columns of `A`_k expressed in the orthonormal basis U_k of its range (which is exact, since `A`_k = U_k Σ_k V_kᵀ, and keeps rounding noise outside the range of `A`_k from entering the reduced problem). The pseudoinverse uses only a machine-precision cutoff, max(shape)·eps relative to the largest singular value of U_kᵀ`A`_k,F itself, not a cutoff tied to σ_max of `A`. For example, with `A` = [[1, 10⁻⁸], [0, 0]], `b` = (1, 0) and x₁ fixed at 0 (bounds [(0, 0), (0, None)]), the remaining column has the singular value 10⁻⁸, which belongs to the retained direction of `A`_k, and x₂ = 10⁸ fits `b` exactly. If z_F lies within the bounds (up to tol_b = `tolerance`·max(1, max|`b`| / max|`A`·`Z`|) in the units of z, i.e. divided by the column factor d_j in u = D⁻¹z with `scale=True`; max|`b`| for a matrix of 0/1 such as a table; with `tolerance`·max(1, max|`b`|), `C` and `b` in units of 10⁹ gave tol_b = 44.7 for the bounds −0.3 ≤ x ≤ 0.9, and the active set returned x₃ = 0.9 instead of −0.3), accept it. Otherwise, step from the current point toward z_F up to the first blocking bound (interpolation), fix the blocking variables at that bound, and repeat 2.
+2. Solve the least-squares problem on the free columns F with the fixed values v moved to the right-hand side, z_F = (U_kᵀ`A`_k,F)⁺ U_kᵀ(`b` − `A`_k,B v), i.e. on the columns of `A`_k expressed in the orthonormal basis U_k of its range (which is exact, since `A`_k = U_k Σ_k V_kᵀ, and keeps rounding noise outside the range of `A`_k from entering the reduced problem). The pseudoinverse uses only a machine-precision cutoff, max(shape)·eps relative to the largest singular value of U_kᵀ`A`_k,F itself, not a cutoff tied to σ_max of `A`. For example, with `A` = [[1, 10⁻⁸], [0, 0]], `b` = (1, 0) and x₁ fixed at 0 (bounds [(0, 0), (0, None)]), the remaining column has the singular value 10⁻⁸, which belongs to the retained direction of `A`_k, and x₂ = 10⁸ fits `b` exactly. If z_F lies within the bounds (up to tol_b = `tolerance`·max|`b`| / max|`A`·`Z`| in the units of z, `tolerance` if `b` = 0, i.e. divided by the column factor d_j in u = D⁻¹z with `scale=True`; max|`b`| for a matrix of 0/1 such as a table; with `tolerance`·max(1, max|`b`|), `C` and `b` in units of 10⁹ gave tol_b = 44.7 for the bounds −0.3 ≤ x ≤ 0.9, and the active set returned x₃ = 0.9 instead of −0.3; with a floor of 1, `tolerance`·max(1, ·), tol_b was absolute for data in small units, e.g. a table in units of 10⁻⁹), accept it. Otherwise, step from the current point toward z_F up to the first blocking bound (interpolation), fix the blocking variables at that bound, and repeat 2.
 3. Check the KKT conditions with the column-weighted gradient g_j = a_jᵀ(`A`_k z − `b`) / w_j, where a_j is column j of `A`_k and w_j = ‖a_j‖₂ / max_k ‖a_k‖₂ its length relative to the longest column (w_j = 1 for a zero column). The weighting makes the check independent of the units of a single column: with `C` = [1, −10⁻⁹], `b` = −1 and 0 ≤ x ≤ 10¹², the raw gradient of x₂ at (0, 0) is only 10⁻⁹, yet x₂ = 10⁹ fits `b` exactly; in the preparation of 5.0.0, (0, 0) was returned as *'converged'* with residual 1. A variable fixed at its lower bound with g_j < −tol_g, or at its upper bound with g_j > tol_g (tol_g = `tolerance`·min(max(1, ‖`A`_kᵀ`b`‖_∞), ‖`A`_k‖_F·‖`b`‖₂), with ‖`A`_k‖_F² for `b` = 0, so that rescaling `C` and `b` by a common factor does not change the result), could improve the fit by moving into the interior. If there is none, verify the full KKT conditions (4.); otherwise, release the one with the largest violation and go to 2.
 4. Verify the result by the full KKT conditions on the `A`_k problem: |g_j| ≤ tol_g for the free variables, g_j ≥ −tol_g at a lower bound and g_j ≤ tol_g at an upper bound. tol_g follows `tolerance`, so a tighter `tolerance` is enforced on the free variables as well. The largest violation of the returned zhat is reported in `self.status["kkt_error"]` (without bounds, max|g_j| of zhat0).
 
-Each pass (2 and 3) counts against `iteration_limit`. If the method does not converge (a repeated free set, i.e. a cycle, or `iteration_limit` passes) or the verification fails, the same problem (`A`_k, bounds) is solved by `scipy.optimize.lsq_linear(..., method="bvls")` with a *RuntimeWarning*, and its solution is verified in the same way; if that fails too, the last feasible point is kept with a *RuntimeWarning*. A bound-violating estimate is never returned. The outcome is reported in `self.status["step1"]` (*'converged'*, *'bvls fallback'* or *'not converged: \<reason\>'*). On convergence (*'converged'* or *'bvls fallback'*), zhat satisfies the KKT conditions of the bounded least-squares problem on `A`_k within tol_g, i.e. it is a minimizer up to this tolerance: the fitted vector `A`_k·zhat is unique, whereas zhat itself is unique only if the free columns have full column rank (the pseudoinverse then takes the minimum-norm free part). The variables at a bound at termination are reported in `self.fixed` and the pass at which each was fixed in `self.fixed_at` (0 = free). Bounds require a diagonal (0/1) `Z`, and coordinates excluded by `Z` (Z_jj = 0) must admit 0.
+Each pass (2 and 3) counts against `iteration_limit`. If the method does not converge (a repeated free set, i.e. a cycle, or `iteration_limit` passes) or the verification fails, the same problem (`A`_k, bounds) is solved by `scipy.optimize.lsq_linear(..., method="bvls")` with a *RuntimeWarning*, and its solution is verified in the same way; if that fails too, the last feasible point is kept with a *RuntimeWarning*. A bound-violating estimate is never returned. The outcome is reported in `self.status["step1"]` (*'converged'*, *'bvls fallback'* or *'not converged: \<reason\>'*). On convergence (*'converged'* or *'bvls fallback'*), zhat satisfies the KKT conditions of the bounded least-squares problem on `A`_k within tol_g, i.e. it is a minimizer up to this tolerance: the fitted vector `A`_k·zhat is unique, whereas zhat itself is unique only if the free columns have full column rank (the pseudoinverse then takes the minimum-norm free part). The variables in the final working set, i.e. fixed at a bound by the active-set method, are reported in `self.fixed` and the pass at which each was fixed in `self.fixed_at` (0 = free). A free variable can also end exactly at a bound (with `C` = I₂, `b` = (2, 1) and bounds (0, 2), x = (2, 1) with no variable fixed), so that binding bounds are best counted from x and the bounds with an explicit tolerance. Bounds require a diagonal (0/1) `Z`, and coordinates excluded by `Z` (Z_jj = 0) must admit 0.
 
 `self.zhat0` stores the unbounded estimate `A`_k⁺`b`; it is the anchor of Step 2. Without bounds, `self.zhat0` equals `self.zhat`.
 
@@ -182,12 +183,12 @@ The scores are prediction diagnostics under the chosen fold design. Random folds
 - **Condition numbers:** `kappaC` = κ(C_canon), where C_canon = [`C` `S` 0] are the constraint rows of `A`; `kappaB` = κ(`A`·C_canon⁺); `kappaA` = κ(`A`). κ = σ_max / σ_min over the singular values σ > `cond_tolerance`·σ_max (default 1e-14), which keeps the results reproducible across platforms.
 - **Goodness of fit:** NRMSE = ‖`b` − `A`z‖₂ / (√N·sd(`b`)), where N is the number of rows of `A`, with the population standard deviation; `nrmse_partial` and `r2_partial` = 1 − ‖`b`_M − `M`x‖² / ‖`b`_M − mean(`b`_M)‖² use the model rows only. A zero standard deviation yields *inf* (NRMSE) or *nan* (R²).
 - **RMSA and correlogram:** the total root mean square alignment of the constraint rows c_i of C_canon, RMSA = sqrt(2 / (k(k−1)) · Σ_{i<j} cos²(c_i, c_j)), and the row-wise RMSA_i = sqrt(1 / (k−1) · Σ_{j≠i} cos²(c_i, c_j)). `corr()` deletes each constraint row in turn, refits the model with the fitted settings, and reports the changes of κ, NRMSE and the norms of zhat, z and x (k refits, which can be slow for many constraint rows). Refits whose Step 1 did not converge or whose Step 2 fell back to zhat are counted in `self.rmsa_failures` and reported by one summary *RuntimeWarning* (count and reasons) after the loop; the same applies to the refits of `ttest(simulate=True)` (`"failures"` in its result).
-- **t-test:** `ttest()` builds a sample of `sample_size` NRMSE values under H₀ and runs a one-sample t-test of H₀: *mean of the sampled NRMSE = observed NRMSE*, t = (NRMSE − mean) / (sd/√N), df = N − 1. The bootstrap (default) resamples the fitted residuals with replacement; their expected sum of squares equals the observed one, so the null mean is close to the observed NRMSE by construction, and the test is a check of the resampling variability rather than a goodness-of-fit test. The simulation (`simulate=True`) replaces `b` (or only `b`_M, with `partial=True`) by draws from a standard normal, uniform or Laplace distribution and re-estimates the model with the fitted settings; it tests whether the observed NRMSE equals the mean NRMSE obtained when the right-hand side is pure noise. The test compares the observed value with the mean of the simulated values, not with their spread, i.e. it does not locate the observed value within the null sample. A larger `sample_size` increases the power of the test for a fixed nonzero difference between the observed value and the null mean; the p-values of finite samples need not decrease monotonically with `sample_size`, and they do not tend to zero if the difference is zero.
+- **t-test:** `ttest()` builds a sample of `sample_size` NRMSE values under H₀ and runs a one-sample t-test of H₀: *mean of the sampled NRMSE = observed NRMSE*, t = (NRMSE − mean) / (sd/√N), df = N − 1. The bootstrap (default) resamples the fitted residuals with replacement; their expected sum of squares equals the observed one, so the null mean is close to the observed NRMSE by construction, and the test is a check of the resampling variability rather than a goodness-of-fit test. The simulation (`simulate=True`) replaces `b` (or only `b`_M, with `partial=True`) by draws from a standard normal, uniform or Laplace distribution and re-estimates the model with the fitted settings; it tests whether the observed NRMSE equals the mean NRMSE obtained when the right-hand side is pure noise. The test compares the observed value with the mean of the simulated values, not with their spread, i.e. it does not locate the observed value within the null sample. A larger `sample_size` increases the power of the test for a fixed nonzero difference between the observed value and the null mean; the p-values of finite samples need not decrease monotonically with `sample_size`, and they do not tend to zero if the difference is zero. The p-values are therefore descriptive: the denominator sd/√N is the Monte Carlo standard error of the sampled mean, which shrinks as `sample_size` grows, so that any nonzero difference becomes significant with enough draws; they measure the precision of the resampling given the fitted data, not the goodness of fit, and the diagnostic intervals (`z_lower`, `z_upper`) have no demonstrated coverage.
 - **Sensitivity bands:** z ∓ |z|·κ(`A`)·‖`b` − `A`z‖₂ / ‖`b`‖₂ (and the corresponding parts for x and y). They are a heuristic, condition-weighted measure of sensitivity: they have zero width for exact fits or zero components, are unbounded (−*inf*, +*inf*) for `b` = 0 (previously *NaN* = 0·*inf*, with a NumPy *RuntimeWarning*), and imply no statistical coverage.
 
 ## Examples
 
-Each example below is self-contained; the output shown was produced by running it with pyclsp 5.0.0 (numpy 64-bit floats; the last digits of solver-dependent values may differ across platforms and solver versions).
+Each example below is self-contained; the output shown was produced by running it with pyclsp 5.0.1 (numpy 64-bit floats; the last digits of solver-dependent values may differ across platforms and solver versions).
 
 ### 1. Quick Example: CMLS (RP)
 
@@ -862,7 +863,7 @@ rho = 0.5537, residual = 0.5537, rank = 3 of 3
 | `x` | final estimate of the unknowns, the first n components of `z` (an `m` × `p` matrix for AP (TM) problems); the slacks are in `y` |
 | `zhat` | Step 1 estimate; with `bounds` or `slack_sign`, a bounded least-squares minimizer on `A`_k (here equal to `x`: with full column rank, the bounded least-squares minimizer is unique, so Step 2 has no other solution to choose) |
 | `zhat0` | unbounded Step 1 estimate `A`_k⁺`b`, the anchor of Step 2 (here, it violates the bound: −0.0653) |
-| `fixed`, `fixed_at` | components of z at a bound at the termination of Step 1, and the pass at which they were fixed (0 = free) |
+| `fixed`, `fixed_at` | components of z in the final working set of Step 1 (fixed at a bound; a free component can also end at a bound), and the pass at which they were fixed (0 = free) |
 | `rho` | ‖`b` − w*‖₂, the smallest residual within the numerical range of `A` under the bounds (*None* if `final=False`) |
 | `residual` | ‖`b` − `A`z‖₂ of the returned z with the original `A` (equal to `rho` unless singular values were discarded or Step 2 fell back to zhat) |
 | `rank` | effective rank of `A`·`Z` (the rank of `A`_k), out of the number of columns of `A` |
@@ -961,6 +962,9 @@ effective rank of `A`·`Z` (of `A`·`Z`·D if `scale` is *True*), i.e. the numbe
 `self.sv_discarded`  : *np.ndarray*<br>
 singular values of `A`·`Z` (of `A`·`Z`·D if `scale` is *True*) at or below the cutoff, treated as zero (empty if none).
 
+`self.cond_tolerance` : *float* or *None*<br>
+relative cutoff of the condition numbers as supplied to `solve()` (*None* = the default, see `solve()`), reused by the refits of `corr()`.
+
 `self.bounds`        : *tuple*, *list* or *None*<br>
 bounds on `x` as supplied: *None* (no bounds), a single (lo, hi) pair, or a sequence of (lo, hi) pairs (*None* = unbounded side).
 
@@ -989,7 +993,7 @@ number of refinement iterations performed in the first step.
 requested number of refinement iterations `r`, reused by the diagnostic refits in `corr()` and `ttest(simulate=True)`.
 
 `self.fixed`         : *np.ndarray*<br>
-boolean mask over `z` of the components at a bound at the termination of the first step (all *False* without bounds).
+boolean mask over `z` of the components in the final working set of the first step (fixed at a bound; a free component can also end at a bound) (all *False* without bounds).
 
 `self.fixed_at`      : *np.ndarray*<br>
 first-step pass at which each component of `z` was fixed (0 = free; a component released by the KKT check gets 0 again).
@@ -1081,10 +1085,12 @@ random seed of the Monte Carlo and bootstrap diagnostics (default *123456789*).
 ### Solver Method: `solve()`
 
 ```python
-self.solve(problem, C, S, M, b, m, p, i, j, zero_diagonal, r, Z, rcond, tolerance, iteration_limit, final, alpha, cond_tolerance, bounds, slack_sign, scale)
+self.solve(problem=..., C=..., S=..., M=..., b=..., m=..., p=..., i=..., j=..., zero_diagonal=..., r=..., Z=..., rcond=..., tolerance=..., iteration_limit=..., final=..., alpha=..., cond_tolerance=..., bounds=..., slack_sign=..., scale=...)
+
+CLSP().solve(C=[[1.0]], b=[2.0])                     # e.g.
 ```
 
-Solves the Convex Least Squares Programming (CLSP) problem. All arguments are passed by keyword.
+Solves the Convex Least Squares Programming (CLSP) problem. All arguments are passed by keyword (the first positional parameters of the method are `tolerance`, `final`, `alpha`, `bounds` and `slack_sign`, so that a positional call does not follow the order above).
 
 This method performs a two-step estimation:<br>
 (1) a pseudoinverse-based solution using either the Moore–Penrose or Bott–Duffin inverse, optionally iterated for refinement and, if `bounds` are set, computed by bounded-variable least squares;<br>
@@ -1373,6 +1379,7 @@ CVXPY's *UserWarning* "Solution may be inaccurate" is not passed on: an *optimal
 | M and Q must have the same number of rows: …. | A `Q` passed to `canonize()` whose rows do not match those of `M` (also a `Q` without `M`, which has 0 rows); it raised NumPy's concatenation *ValueError*. |
 | m = … and p = … do not match the … columns of C and M (x is m × p). | In a general problem, `m`·`p` (or `m` or `p` alone, a divisor) must equal the number of columns; `m=3` for two variables raised NumPy's reshape *ValueError*, and `m="bad"` a *TypeError*. |
 | The matrix A and vector b must have the same number of rows: …. | `b` must have one entry per row of `A`: the constraint rows (for AP (TM), the totals and then the rows of a supplied `C`), then the model rows (the zeros of `zero_diagonal` are appended automatically). Checked by `canonize()` itself, so also if it is called directly (it stored `A` with two rows and `b` with one). |
+| b must have … rows (C and M; the … zero-diagonal rows are appended), got …. | With `zero_diagonal`, `b` holds the rows of `C` and `M` only, and the zeros are appended; a surplus entry was dropped without notice. |
 | C, S, M, Q and b must be finite (no NaN or inf). | Non-finite entries in the blocks or in `b`, checked by `canonize()` (also if called directly, which accepted NaN); `solve()` checks `Z` and a new `b` for a stored `A` with the message below. |
 | C must not contain masked (missing) values. (likewise `S`, `M`, `Q`, `b`, `Z`) | An *np.ma* array with masked entries, also inside a list, a tuple or an object array (`[np.ma.array(…)]` bypassed the check of the outer object): `np.asarray()` would use their hidden values (a masked 99 in `b` gave x = (99, 2)). A masked array without masked entries is accepted. |
 | C must be numeric, not a date or time (convert it to numbers explicitly). (likewise `S`, `M`, `Q`, `b`, `Z`) | A *datetime64* or *timedelta64* array, or a date or time (*datetime64*, *timedelta64*, *datetime.date*, *datetime.time*, *datetime.timedelta*) inside a list, a tuple or an object array, which would become its days or seconds since 1970 (the same dates gave x = (20454, 20455) in days and (1767225600, 1767312000) in seconds; an object array of dates bypassed the check of the dtype). |
@@ -1383,7 +1390,7 @@ CVXPY's *UserWarning* "Solution may be inaccurate" is not passed on: an *optimal
 | iteration_limit must be a positive whole number. | An `iteration_limit` that is not a scalar, finite whole number ≥ 1. |
 | C must be a numeric array (not ragged) of finite floating-point values. / C must have at most 2 dimensions, got …. / C must be a 2-D array. (likewise `S`, `M`, `b`, `Z`; at most 1 dimension for `b`, a column or row vector is accepted) | Inputs are converted with `np.asarray(…, dtype=float64)`, so lists and tuples are accepted; a scalar `C` or `M` is read as a 1 × 1 matrix and a scalar `b` as a vector of length 1. Non-numeric, ragged or higher-dimensional inputs, and 1-D `C`, `S`, `M` or `Z` (a row or a column?) are rejected. |
 | corr() requires a fitted model. / ttest() requires a fitted model. | A diagnostic called before `solve()` (for `cv_alpha()`, see below). |
-| Matrix Z must be symmetric, idempotent and match the number of columns in A: …. | `Z` acts on all columns of `A` (x and the slacks of `S`), so it is (n + s) × (n + s). |
+| Matrix Z must be symmetric, idempotent and match the number of columns in A: …. | `Z` acts on all columns of `A` (x and the slacks of `S`), so it is (n + s) × (n + s). The message gives the expected and the actual shape, or says that a `Z` of the right shape is not symmetric and idempotent (within `tolerance`). |
 | bounds must be None, a (lo, hi) pair, or a sequence of … (or 1) (lo, hi) pairs with lo ≤ hi. | Malformed `bounds`, NaN, or lo > hi. |
 | bounds require a diagonal (0/1) Z. / scale requires a diagonal (0/1) Z. | `bounds`, `slack_sign=True` or `scale=True` combined with a non-diagonal `Z`. |
 | bounds conflict with Z: a coordinate excluded by Z (Z_jj = 0) is 0, but its bounds exclude 0. | A coordinate excluded by `Z` must admit 0. |
@@ -1419,6 +1426,18 @@ CVXPY's *UserWarning* "Solution may be inaccurate" is not passed on: an *optimal
 | 40 × 40 | 1,600 | 120 × 1,600 | 0.3 s | 20 MB | 26 s (80 refits) |
 | 80 × 80 | 6,400 | 240 × 6,400 | 4 s | 328 MB | not measured |
 
+## What's New in 5.0.1
+
+Version 5.0.1 fixes the defects found in an external review of version 5.0.0; the full list of changes is in [CHANGELOG.md](https://github.com/econcz/pyclsp/blob/main/CHANGELOG.md).
+
+- A failed `solve()` on an existing model (e.g. with an invalid `Z`) restores every attribute; before, the model kept the new `b` with the old estimate, status and residual. Found in an external review.
+- The bound tolerance of the bounded first step no longer has a floor of 1: it is `tolerance`·max|`b`| / max|`A`·`Z`| in the units of z (`tolerance` if `b` = 0) instead of `tolerance`·max(1, max|`b`| / max|`A`·`Z`|), which was absolute for data in small units (e.g. a table in units of 10⁻⁹), so that the bounded first step no longer depends on the units of the data (at α = 1, nor does the estimate; for 0 < α < 1, the elastic-net estimate of Step 2 depends on the units, since its L1 and L2 terms scale differently). Found in an external review.
+- With `zero_diagonal=True`, a `b` with more entries than the rows of `C` and `M` raises an error ("b must have … rows (C and M; the … zero-diagonal rows are appended), got ….") instead of dropping the surplus entries without notice. Found in an external review.
+- `corr()` refits with the `cond_tolerance` of the fit (new attribute `cond_tolerance`) instead of the default, so that the condition numbers of the deletion fits use the cutoff of the baseline. Found in an external review.
+- The error for an invalid `Z` says whether its shape is wrong or a `Z` of the right shape is not symmetric and idempotent (within `tolerance`).
+- The check that `Z` is symmetric and idempotent is absolute, within `tolerance` (the entries of a projector are at most 1 in absolute value): a relative term of 10⁻⁵ (as in numpy's `allclose`) accepted e.g. `Z` = 0.999995 with `tolerance` = 10⁻¹², whose fit was *'optimal'* with ρ = 0 and a residual of 5·10⁻⁶. Found in an external review.
+- Documentation: the cutoff of the Gram-matrix route is squared on the eigenvalues; `fixed` is the final working set of the first step (a free variable can also end at a bound); the t-test p-values are descriptive (the denominator is the Monte Carlo standard error); the `solve()` reference shows a keyword call (the first positional parameters are `tolerance`, `final`, `alpha`, `bounds` and `slack_sign`).
+
 ## What's New in 5.0.0
 
 Version 5.0.0 revises both steps of the estimator; the full list of changes is in [CHANGELOG.md](https://github.com/econcz/pyclsp/blob/main/CHANGELOG.md).
@@ -1445,7 +1464,7 @@ Bolotov, I. (2025). CLSP: Linear Algebra Foundations of a Modular Two-Step Conve
 
 and the version of the package you used (`clsp.__version__`):
 
-pyclsp, version 5.0.0: Modular Two-Step Convex Optimization Estimator for Ill-Posed Problems [Python package]. [https://github.com/econcz/pyclsp](https://github.com/econcz/pyclsp)
+pyclsp, version 5.0.1: Modular Two-Step Convex Optimization Estimator for Ill-Posed Problems [Python package]. [https://github.com/econcz/pyclsp](https://github.com/econcz/pyclsp)
 
 ```bibtex
 @article{bolotov2025clsp,
@@ -1463,14 +1482,14 @@ pyclsp, version 5.0.0: Modular Two-Step Convex Optimization Estimator for Ill-Po
 @software{pyclsp,
   title   = {pyclsp: Modular Two-Step Convex Optimization Estimator for
              Ill-Posed Problems},
-  version = {5.0.0},
+  version = {5.0.1},
   url     = {https://github.com/econcz/pyclsp}
 }
 ```
 
 ## Acknowledgements
 
-The preparation of version 5.0.0 — code changes, tests and documentation — was assisted by Claude (Anthropic), an AI assistant.
+The preparation of versions 5.0.0 and 5.0.1 — code changes, tests and documentation — was assisted by Claude (Anthropic), an AI assistant.
 
 ## Bibliography
 Bolotov, I. (2025). CLSP: Linear Algebra Foundations of a Modular Two-Step Convex Optimization-Based Estimator for Ill-Posed Problems. *Mathematics*, *13*(21), 3476. [https://doi.org/10.3390/math13213476](https://doi.org/10.3390/math13213476)
