@@ -150,6 +150,12 @@ def CLSPCanonicalForm(
             M_diag = np.zeros((min(m, p), m * p))
             for k in range(min(m, p)):
                 M_diag[k, k * p + k] = 1
+            # b holds the C and M rows only; the zeros are appended here
+            n_rhs  = C.shape[0] + (0 if M_flag else M.shape[0])
+            if self.b.shape[0] != n_rhs:
+                raise self.error(f"b must have {n_rhs} rows (C and M; the "
+                                 f"{min(m, p)} zero-diagonal rows are "
+                                 f"appended), got {self.b.shape[0]}.")
             M      = M_diag.copy() if M_flag else np.vstack([M, M_diag])
             self.b = np.vstack([self.b[0:C.shape[0]],
                                 np.zeros((min(m, p), 1)) if M_flag
@@ -323,7 +329,9 @@ def CLSPCorrelogram(
                           r=self.r_max,       rcond=self.rcond,
                           tolerance=self.tolerance,
                           bounds=self.bounds, slack_sign=self.slack_sign,
-                          iteration_limit=self.iteration_limit)
+                          iteration_limit=self.iteration_limit,
+                          cond_tolerance=getattr(self, "cond_tolerance",
+                                                 None))
                 failures            += [_refit_failure(tmp.status)]
                 self.rmsa_i[i]       = (lambda C,  i: np.sqrt(np.sum([(np.dot(
                                                C[i] / norms[i], C[j] / norms[j])

@@ -98,7 +98,7 @@ def _close(a, b, tol=TOL):
 def test_imports_package_under_test():
     path = Path(clsp.__file__).resolve().parent
     assert (path != ROOT / "clsp") if INSTALLED else (path == ROOT / "clsp")
-    assert clsp.__version__ == "5.0.0"
+    assert clsp.__version__ == "5.0.1"
 
 # 1. Canonical form
 def test_canonical_form_general():
@@ -2001,6 +2001,58 @@ def test_empty_design_without_lapack_or_solver():
     m, msg = _warns_all(lambda: CLSP().solve(C=[[1.0, 2.0]], b=[5.0]))
     _, msg = _warns_all(lambda: (m.corr(), m.summary()))
     assert not msg and np.isnan(m.rmsa)                # one row: no pair
+
+# 5.0.1: a failed refit, the cutoff of corr(), a surplus RHS entry, units
+def test_failed_refit_keeps_model():
+    m = CLSP().solve(C=[[1.0]], b=[2.0])
+    before = {k: v for k, v in m.__dict__.items() if not callable(v)}
+    _raises(lambda: m.solve(C=[[1.0]], b=[99.0], Z=[[2.0]]), "Z")
+    assert np.array_equal(m.b, [[2.0]]) and np.allclose(m.z, [[2.0]])
+    assert m.residual == 0.0 and m.status["final"] == before["status"]["final"]
+    assert set(k for k, v in m.__dict__.items()
+               if not callable(v)) == set(before)
+    assert np.allclose(m.solve(b=[3.0]).z, [[3.0]])    # still usable
+
+def test_corr_keeps_cond_tolerance():
+    C = np.diag([1.0, 1e-8, 1e-10])
+    m = CLSP().solve(C=C, b=np.ones(3), cond_tolerance=1e-6)
+    assert m.cond_tolerance == 1e-6
+    ref = [CLSP().solve(C=np.delete(C, i, 0), b=np.ones(2),
+                        cond_tolerance=1e-6).kappaA - m.kappaA
+           for i in range(3)]
+    assert np.allclose(m.corr()["rmsa_dkappaA"], ref)
+    assert CLSP().solve(C=C, b=np.ones(3)).cond_tolerance is None
+
+def test_zero_diagonal_rhs_length():
+    _raises(lambda: CLSP().solve(problem="ap", m=2, p=2,
+                                 b=[1, 1, 1, 1, 999], zero_diagonal=True),
+            "b must have 4 rows")
+    m = CLSP().solve(problem="ap", m=2, p=2, b=[1, 1, 1, 1],
+                     zero_diagonal=True)
+    assert m.b.shape == (6, 1) and np.all(m.b[4:] == 0)
+
+def test_bounded_fit_unit_invariant():
+    rng = np.random.default_rng(5)
+    C   = rng.random((4, 6))
+    b   = C @ rng.random(6)
+    ref = CLSP().solve(C=C, b=b, bounds=(0, None))
+    for s in (1e-9, 1e9):
+        m = CLSP().solve(C=C, b=b * s, bounds=(0, None))
+        assert np.allclose(m.x / s, ref.x, atol=1e-8), s
+
+def test_projector_absolute_tolerance():
+    # |Z·Z − Z| ≈ 5e-6 > tolerance: rejected (numpy's rtol=1e-5 accepted it)
+    try:
+        CLSP().solve(C=[[1.0]], b=[1.0], Z=[[0.999995]], tolerance=1e-12)
+    except CLSPError as e:
+        assert "not symmetric and idempotent" in str(e)
+    else:
+        raise AssertionError("a non-idempotent Z was accepted")
+    # a computed projector passes with the default tolerance
+    P = np.array([[1.0, 1.0], [1.0, -1.0], [0.0, 2.0]])
+    Z = P @ np.linalg.pinv(P)
+    m = CLSP().solve(C=np.eye(3), b=[1.0, 2.0, 3.0], Z=Z)
+    assert np.allclose(m.z.ravel(), Z @ [1.0, 2.0, 3.0])
 
 # Plain-script runner
 if __name__ == "__main__":

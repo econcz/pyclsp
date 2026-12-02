@@ -6,6 +6,8 @@ warnings.filterwarnings(
     module=r"scs(\.|$)"
 )
 import numbers
+import copy
+from   types          import MethodType
 import numpy          as     np
 import scipy.linalg   as     la
 import cvxpy          as     cp
@@ -316,6 +318,9 @@ def CLSPSolveInstance(
           not 0.0 <= cond_tolerance < 1.0)):
         raise self.error("cond_tolerance must be None or a finite number in "
                          "[0, 1).")
+    # kept for the refits of corr() (None: the internal cutoff)
+    self.cond_tolerance  = (float(cond_tolerance) if cond_tolerance is not None
+                            else None)
     if kwargs.get("solver", "") is None:               # None: the default
         kwargs.pop("solver")                           # (and the retry)
     # one name, e.g. not a list or an array
@@ -399,16 +404,22 @@ def CLSPSolveInstance(
         self.slack_sign      = bool(slack_sign)
     if scale           is not None:
         self.scale           = bool(scale)
-    try:
-        if (not np.allclose(self.Z,          self.Z.T, atol=self.tolerance) or
-            not np.allclose(self.Z @ self.Z, self.Z,   atol=self.tolerance) or
-            self.Z.shape[0] != self.A.shape[1]):
-            raise ValueError
-    except ValueError:
+    # the shape first (Z @ Z of a non-square Z raises), then the projector
+    n_A = self.A.shape[1]
+    if  self.Z.ndim != 2 or self.Z.shape != (n_A, n_A):
         raise self.error(f"Matrix Z must be symmetric, idempotent and "
                          f"match the number of columns in A: expected "
-                         f"({self.A.shape[1]}, {self.A.shape[1]}), "
-                         f"got {self.Z.shape}.")
+                         f"({n_A}, {n_A}), got {self.Z.shape}.")
+    # an absolute test (rtol=0): the entries of a projector are at most 1
+    # in absolute value, and numpy's default rtol=1e-5 accepted, e.g.
+    # Z = 0.999995 for tolerance=1e-12
+    if  (not np.allclose(self.Z,          self.Z.T, rtol=0, atol=self.tolerance)
+         or not np.allclose(self.Z @ self.Z, self.Z, rtol=0,
+                            atol=self.tolerance)):
+        raise self.error(f"Matrix Z must be symmetric, idempotent and "
+                         f"match the number of columns in A: Z is "
+                         f"({n_A}, {n_A}) but not symmetric and idempotent "
+                         f"(within tolerance).")
     # (x_lb), (x_ub) Bounds on x and, if signed, on the S-block slacks
     n_x        = self.C_idx[1]
     try:
@@ -508,12 +519,16 @@ def CLSPSolveInstance(
                                   self.b) / s[keep].reshape(-1, 1)))
         self.zhat0        = d.reshape(-1, 1) * u0
         # solve the bounded least-squares problem on A_k (BVLS); the bound
-        # tolerance tolerance·max(1, max|b| / max|A·Z|) is in the units of
-        # z (max|b| if A is of 0/1, e.g. a table) and converted to u
+        # tolerance tolerance·max|b| / max|A·Z| is in the units of z (max|b|
+        # if A is of 0/1, e.g. a table) and converted to u; it is relative,
+        # so that it follows a common rescaling of b (with a floor of 1,
+        # values of z below 1, e.g. a table in units of 1e-9, all lay within
+        # the tolerance of a bound at 0 and the active set failed)
         a_max             = np.max(np.abs(self.A @ self.Z), initial=0.0)
         # A may carry units: C, b in 1e9 leave z as is
-        s_z               = max(1.0, np.max(np.abs(self.b), initial=0.0) /
-                                (a_max if a_max > 0.0 else 1.0))
+        s_z               = np.max(np.abs(self.b), initial=0.0) / (
+                                a_max if a_max > 0.0 else 1.0)
+        s_z               = s_z if np.isfinite(s_z) and s_z > 0.0 else 1.0
         if bounded:
             (u_hat,     fixed,
              fixed_at,  s_step1,
@@ -878,10 +893,21 @@ def CLSPSolve(
         raise self.error(f"alpha must be a single value in [0, 1], got "
                          f"{alpha!r}.")
 
-    return CLSPSolveInstance(self, tolerance=tolerance, final=final,
-                                   alpha=alpha,         bounds=bounds,
-                                   slack_sign=slack_sign,
-                                   *args, **kw)
+    # a failed (re)fit leaves the model as it was, not a mix of the new
+    # inputs and the old solution
+    state = {k: copy.deepcopy(v) for k, v in self.__dict__.items()
+                                 if not isinstance(v, MethodType)}
+    try:
+        return CLSPSolveInstance(self, tolerance=tolerance, final=final,
+                                       alpha=alpha,         bounds=bounds,
+                                       slack_sign=slack_sign,
+                                       *args, **kw)
+    except BaseException:
+        for k in [k for k, v in self.__dict__.items()
+                    if k not in state and not isinstance(v, MethodType)]:
+            del self.__dict__[k]
+        self.__dict__.update(state)
+        raise
 
 def _bvls(
     A:         np.ndarray,      b:               np.ndarray,
@@ -917,9 +943,9 @@ def _bvls(
         problems are solved.
     tol_b : float, np.ndarray or None, default = None
         Bound tolerance, a scalar or one value per component. The caller
-        passes tolerance · max(1, max|b| / max|A·Z|) (the scale of z)
-        converted to the units of u = D⁻¹·z, i.e. divided by d (unchanged
-        without `scale`); if None, tolerance · max(1, max|b|).
+        passes tolerance · max|b| / max|A·Z| (the scale of z; tolerance
+        if b = 0) converted to the units of u = D⁻¹·z, i.e. divided by d
+        (unchanged without `scale`); if None, tolerance · max(1, max|b|).
 
     Returns
     -------
