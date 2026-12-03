@@ -1,5 +1,6 @@
 import warnings
 import copy
+import pickle
 import datetime
 import numbers
 import numpy as np
@@ -307,7 +308,8 @@ def CLSPCorrelogram(
 
     # (RMSA) Constraint-wise RMSA and the changes of κ, NRMSE and the norms
     if len(self.rmsa_i) != self.C_idx[0] or reset:
-        tmp               = copy.deepcopy(self)
+        tmp               = _copy(self)
+        kw                = _solver_kw(self, self.alpha)
         k                 = self.C_idx[0]
         p                 = self.C_idx[1]
         C_canon           = self.A[:k]
@@ -328,13 +330,13 @@ def CLSPCorrelogram(
                 tmp.A_base = np.delete(self.A_base, i, axis=0)
                 tmp.b      = np.delete(self.b, i, axis=0)
                 tmp.C_idx  = (k - 1, p)
-                tmp.solve(final=self.final, alpha=self.alpha,
-                          r=self.r_max, rcond=self.rcond,
-                          tolerance=self.tolerance,
-                          bounds=self.bounds, slack_sign=self.slack_sign,
-                          iteration_limit=self.iteration_limit,
-                          cond_tolerance=getattr(self, "cond_tolerance",
-                                                 None))
+                kw = _refit(tmp, kw, final=self.final, alpha=self.alpha,
+                            r=self.r_max, rcond=self.rcond,
+                            tolerance=self.tolerance,
+                            bounds=self.bounds, slack_sign=self.slack_sign,
+                            iteration_limit=self.iteration_limit,
+                            cond_tolerance=getattr(self, "cond_tolerance",
+                                                   None))
                 failures += [_refit_failure(tmp.status)]
                 self.rmsa_i[i]       = (lambda C, i: np.sqrt(np.sum([(np.dot(
                                                C[i] / norms[i], C[j] / norms[j])
@@ -518,18 +520,22 @@ def CLSPTTest(
                         np.inf)(bootstrap.ravel(), b)
             # (re)generate a parametric Monte Carlo sample
             else:
-                tmp = copy.deepcopy(self)
+                tmp = _copy(self)
+                kw  = _solver_kw(self, self.alpha)
                 for i in range(sample_size):
                     tmp.b = (dist_fn(self.b.shape[0])
                              if not partial else
                              np.vstack([self.b[:self.C_idx[0]],
                              dist_fn(self.b[self.C_idx[0]:].shape[0])
                              ]))                       # simulate b_M only
-                    tmp.solve(final=self.final, alpha=self.alpha,
-                              r=self.r_max, rcond=self.rcond,
-                              tolerance=self.tolerance,
-                              bounds=self.bounds, slack_sign=self.slack_sign,
-                              iteration_limit=self.iteration_limit)
+                    kw = _refit(tmp, kw, final=self.final,
+                                alpha=self.alpha, r=self.r_max,
+                                rcond=self.rcond, tolerance=self.tolerance,
+                                bounds=self.bounds,
+                                slack_sign=self.slack_sign,
+                                iteration_limit=self.iteration_limit,
+                                cond_tolerance=getattr(self,
+                                               "cond_tolerance", None))
                     self.nrmse_ttest[i] = (tmp.nrmse
                                            if not partial else
                                            tmp.nrmse_partial)
@@ -614,7 +620,9 @@ def CLSPCVAlpha(
 
     refit : bool, default = False
         If True and the result is informative, the model is refitted with
-        the best α. Otherwise, the model is left unchanged.
+        the best α and the fitted settings (cond_tolerance and the CVXPY
+        options included; at an α with another default solver, the options
+        only if `solver` was given). Otherwise, the model is left unchanged.
 
     Returns
     -------
@@ -696,7 +704,9 @@ def CLSPCVAlpha(
     fails = []
     fits  = []                                         # solver log
     if reason is None:
-        tmp = copy.deepcopy(self)
+        tmp = _copy(self)
+        # options per α (dropped once, not in every fold, if rejected)
+        kws = [_solver_kw(self, alpha) for alpha in alphas]
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=RuntimeWarning)
             for f, h in enumerate(np.array_split(self.rng.permutation(l),
@@ -705,14 +715,19 @@ def CLSPCVAlpha(
                 tmp.b      = np.delete(self.b, k + h, axis=0)
                 for a, alpha in enumerate(alphas):
                     retry = None                       # CLARABEL retry
-                    for kw in ({}, {"solver": "CLARABEL"}):
-                        tmp.solve(final=self.final, alpha=alpha,
-                                  r=self.r_max, rcond=self.rcond,
-                                  tolerance=self.tolerance,
-                                  bounds=self.bounds,
-                                  slack_sign=self.slack_sign,
-                                  iteration_limit=self.iteration_limit, **kw)
-                        error = _refit_failure(tmp.status)
+                    for n_kw, kw in enumerate((kws[a],
+                                               {"solver": "CLARABEL"})):
+                        kw = _refit(tmp, kw, final=self.final,
+                                    alpha=alpha, r=self.r_max,
+                                    rcond=self.rcond,
+                                    tolerance=self.tolerance,
+                                    bounds=self.bounds,
+                                    slack_sign=self.slack_sign,
+                                    iteration_limit=self.iteration_limit,
+                                    cond_tolerance=getattr(
+                                        self, "cond_tolerance", None))
+                        kws[a] = kws[a] if n_kw else kw
+                        error  = _refit_failure(tmp.status)
                         if error is None:
                             break
                         retry = retry or f"{tmp.status['solver']}: {error}"
@@ -757,8 +772,10 @@ def CLSPCVAlpha(
                       f"best = {best}", RuntimeWarning)
 
     # Refit with the best α and return the result
-    if refit and reason is None:
-        self.solve(final=self.final, alpha=best, r=self.r_max)
+    if refit and reason is None:                       # fitted settings
+        _refit(self, kws[alphas.index(best)], final=self.final,
+               alpha=best, r=self.r_max,
+               cond_tolerance=getattr(self, "cond_tolerance", None))
     self.cv_alpha_result = {
         "alpha": alphas,
         "cv_rmse_mean": mean.tolist(),
@@ -817,7 +834,8 @@ def CLSPSummary(
                             "fixed", "fixed_at",
                             "nrmse_ttest",
                             "nrmse_ttest_key",
-                            "nrmse_ttest_failures"} and
+                            "nrmse_ttest_failures",
+                            "solver_kwargs"} and
                     not callable(v)}
     if self.zhat is not None:
         summary = {'inverse': ("Bott-Duffin" if self.Z is not None and
@@ -934,6 +952,98 @@ def _refit_failure(
             f"final: {status['final']}"
             if str(status["final"]).startswith("fallback") else
             None)
+
+class _Options(dict):
+    """
+    CVXPY options of a fit (`solver_kwargs`). Their values are shared, not
+    copied, by `copy.copy()` and `copy.deepcopy()` (e.g. a solver
+    environment cannot be copied), and those that the standard pickle
+    cannot pickle are left out when they are pickled.
+    """
+    def __copy__(self):
+        return _Options(self)
+
+    def __deepcopy__(self, memo):
+        return _Options(self)
+
+    def __reduce__(self):
+        def _picklable(v):
+            try:
+                pickle.dumps(v)
+                return True
+            except Exception:
+                return False
+        return _Options, ({k: v for k, v in self.items() if _picklable(v)},)
+
+def _copy(
+    self,
+) -> object:
+    """
+    Return a deep copy of the model for the diagnostic refits; the values
+    of the CVXPY options are shared, not copied (e.g. a solver
+    environment cannot be copied).
+    """
+    kw = getattr(self, "solver_kwargs", None) or {}
+    return copy.deepcopy(self, {id(v): v for v in kw.values()})
+
+def _refit(
+    tmp,
+    kw: dict,
+    **settings,
+) -> dict:
+    """
+    Refit `tmp` with `settings` and the CVXPY options `kw`. Options that
+    the solver rejects with a TypeError (an unknown name; for CLARABEL and
+    SCS also a wrong type) or OSQP's "Unrecognized settings" (e.g. given
+    at a fit that called no solver) are dropped and `solver` is kept;
+    without it, the refit uses the default solvers, as in 5.0.1. Other
+    errors (e.g. of a value out of range) are not handled.
+
+    Returns
+    -------
+    dict
+        The options used, for the next refit.
+    """
+    # kw, then `solver` alone, then no options
+    tries = [kw] + ([{k: v for k, v in kw.items() if k == "solver"}]
+                    if set(kw) - {"solver"} else [])
+    tries = tries + ([{}] if tries[-1] else [])
+    for n, k_w in enumerate(tries):
+        try:
+            tmp.solve(**settings, **k_w)
+        except TypeError:
+            if n == len(tries) - 1:
+                raise
+            continue
+        if (n == len(tries) - 1 or not set(k_w) - {"solver"} or
+            not any("Unrecognized settings" in str(tmp.status.get(k))
+                    for k in ("final", "retry"))):
+            return k_w
+
+def _solver_kw(
+    self,
+    alpha: float,
+) -> dict:
+    """
+    Return the CVXPY options of the fit for a diagnostic refit at `alpha`.
+
+    All options are reused if `solver` was given; without it, only at an α
+    with the default solver of the fit (OSQP for α = 1, CLARABEL for α <
+    1): the options of one solver (e.g. eps_abs of OSQP) fail in another.
+
+    Parameters
+    ----------
+    alpha : float
+        α of the refit.
+
+    Returns
+    -------
+    dict
+        Keyword arguments for `solve()` ({} if none apply).
+    """
+    kw = dict(getattr(self, "solver_kwargs", None) or {})
+    return (kw if "solver" in kw or (alpha == 1) == (self.alpha == 1) else
+            {})
 
 def _numeric(x, name, error, ndim=2, row=False):
     """

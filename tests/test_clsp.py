@@ -10,8 +10,11 @@ import io
 import os
 import sys
 import contextlib
+import copy
 import datetime
 import itertools
+import pickle
+import threading
 import traceback
 import warnings
 from fractions import Fraction
@@ -2053,6 +2056,322 @@ def test_projector_absolute_tolerance():
     Z = P @ np.linalg.pinv(P)
     m = CLSP().solve(C=np.eye(3), b=[1.0, 2.0, 3.0], Z=Z)
     assert np.allclose(m.z.ravel(), Z @ [1.0, 2.0, 3.0])
+
+# Unreleased: small components next to large ones (componentwise KKT
+# tolerances of the bounded Step 1, row check of the polish) and the
+# settings of the diagnostic refits
+def _rel_err(x, ref):
+    """Largest error relative to each component (absolute for zeros)."""
+    x, ref = np.ravel(x), np.ravel(ref)
+    return float(np.max(np.abs(x - ref) / np.maximum(np.abs(ref), 1.0)))
+
+def _cv_data():
+    """README Example 5 data (replication 3): cv_alpha() is informative."""
+    rng   = np.random.default_rng(7)
+    X     = rng.uniform(0, 3, size=(4, 4))
+    X[rng.random((4, 4)) < 0.3] = 0.0
+    cells = rng.choice(16, size=8, replace=False)
+    for _ in range(4):
+        b = np.r_[X.sum(1), X.sum(0),
+                  X.ravel()[cells] + 0.3 * rng.standard_normal(8)]
+    return dict(problem="ap", m=4, p=4, M=np.eye(16)[cells], b=b,
+                bounds=(0, None))
+
+def test_redundant_bound_keeps_unique_table():
+    # row totals = column totals = known diagonal = (S, 1, 1, 1): x ≥ 0
+    # forces the off-diagonal cells to 0, so diag(d) is the only solution;
+    # an upper bound of 2S excludes no feasible table (5.0.1: with (0, 2S)
+    # the unit cells were 0, rho 3, 'converged'/'optimal')
+    for S in (1e4, 1e8, 1e9):
+        d = np.array([S, 1.0, 1.0, 1.0])
+        A = np.vstack([_ap_matrix(4, 4), np.eye(16)[[0, 5, 10, 15]]])
+        b = np.r_[d, d, d]
+        z_ref, rho_ref = _bounded_ls(A, b, np.zeros(16), np.full(16, 2 * S))
+        assert _rel_err(z_ref, np.diag(d)) < 1e-6 and rho_ref < 1e-6 * S
+        t = max(1e-6, 1e-14 * S)                       # rounding of S
+        for bounds in ((0, None), (0, 2 * S), (0, 1e3 * S)):
+            m = CLSP().solve(problem="ap", m=4, p=4, M=np.eye(16)[[0, 5, 10,
+                             15]], b=b, bounds=bounds)
+            assert m.status["step1"] == "converged", (S, bounds)
+            assert _rel_err(m.zhat, np.diag(d)) < t, (S, bounds)
+            assert _rel_err(m.x, np.diag(d)) < t, (S, bounds)
+            assert m.rho < 1e-6 * max(1.0, S * 1e-8), (S, bounds, m.rho)
+
+def test_bvls_release_small_component():
+    # C = I₂, b = (1e8, 1), 0 ≤ x ≤ 2e8: x₂ = 1 starts fixed at 0 with a
+    # KKT violation of 1, below 5.0.1's tol_g = 1.49 (zhat (1e8, 0), rho 1)
+    m = CLSP().solve(C=np.eye(2), b=[1e8, 1.0], bounds=(0, 2e8),
+                     final=False)
+    assert _rel_err(m.zhat, [1e8, 1.0]) < 1e-12
+    assert _rel_err(m.x, [1e8, 1.0]) < 1e-12
+    # a common rescaling of C and b leaves the estimate unchanged (5.0.1:
+    # (6e7, 1) at c = 1, (6e7, 0) at c = 1e-6)
+    for c in (1.0, 1e-6, 1e6):
+        m = CLSP().solve(C=c * np.eye(2), b=c * np.array([6e7, 1.0]),
+                         bounds=(0, 1.2e8), final=False)
+        assert _rel_err(m.zhat, [6e7, 1.0]) < 1e-9, c
+
+def test_bvls_clipped_component_fixed():
+    # rows x₁ = -1, x₂ = 1, x₁ + x₂ = 0, x₃ = S, x ≥ 0: the least-squares
+    # step gives x₁ = -1, within 5.0.1's tol_b at S ≥ 1e8; x₁ was clipped
+    # but kept free, so x₂ stayed at 1 instead of 0.5 (rho 1.414 instead
+    # of sqrt(1.5))
+    C = np.array([[1, 0, 0], [0, 1, 0], [1, 1, 0], [0, 0, 1.0]])
+    for S in (1e6, 1e8, 1e9):
+        b            = np.array([-1.0, 1.0, 0.0, S])
+        z_ref, r_ref = _bounded_ls(C, b, np.zeros(3), np.full(3, np.inf))
+        assert _rel_err(z_ref, [0.0, 0.5, S]) < 1e-9
+        m = CLSP().solve(C=C, b=b, bounds=(0, None), final=False)
+        assert m.status["step1"] == "converged", S
+        assert _rel_err(m.zhat, [0.0, 0.5, S]) < 1e-9, (S, m.zhat.ravel())
+        r = np.linalg.norm(b - C @ m.zhat.ravel())     # rho of Step 1
+        assert abs(r - np.sqrt(1.5)) < 1e-9 and abs(r_ref - r) < 1e-9
+
+def test_bvls_rounding_level_of_the_terms():
+    # the rounding level of the gradient follows the terms of A·z - b,
+    # ‖|A|·|z|‖₂ + ‖b‖₂: a large z₂ on a short column (x₁ - e·x₂ = -1
+    # needs x₂ = 1/e) must not hide x₃ = β (‖A‖_F·‖z‖₂ would give 0)
+    for e, beta in ((1e-9, 1e-6), (1e-12, 1e-3)):
+        m = CLSP().solve(C=[[1.0, -e, 0.0], [0.0, 0.0, 1.0]],
+                         b=[-1.0, beta], final=False,
+                         bounds=[(0, 1e15), (0, 1e15), (0, 1)])
+        assert m.status["step1"] == "converged", e
+        assert abs(m.zhat[2, 0] - beta) < 1e-6 * beta, (e, m.zhat.ravel())
+    # ... nor the fix of a clipped component: rows x₁ = -d, x₂ = d,
+    # x₁ + x₂ = 0, x₃ = 1e8 and x₄ - 1e-12·x₅ = -1, x₄ ≤ 1 (x₂ = d / 2)
+    C = np.zeros((5, 5))
+    C[[0, 1, 2, 2, 3, 4, 4], [0, 1, 0, 1, 2, 3, 4]] = [1, 1, 1, 1, 1, 1,
+                                                       -1e-12]
+    m = CLSP().solve(C=C, b=[-1e-3, 1e-3, 0.0, 1e8, -1.0], final=False,
+                     bounds=[(0, None)] * 3 + [(0, 1), (0, None)])
+    assert m.status["step1"] == "converged"
+    assert abs(m.zhat[1, 0] - 5e-4) < 1e-9, m.zhat.ravel()
+    # no overflow of ‖b‖₂ above ~1e154 (f_j = tol_j = inf would accept
+    # the start point as 'converged')
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        m = CLSP().solve(C=np.eye(2), b=[1e155, 2e155], bounds=(0, 3e155),
+                         final=False)
+    assert _rel_err(m.zhat.ravel() / 1e155, [1.0, 2.0]) < 1e-12
+    # rounding noise at the exact zeros of a table is clipped, not fixed
+    # and solved again (one extra solve per zero cell would be 7–14×
+    # slower)
+    rng     = np.random.default_rng(20)
+    X       = rng.integers(1, 50, (20, 20)).astype(float)
+    X[rng.random((20, 20)) < 0.5] = 0.0
+    n_ls, f = [0], clsp.solver._pinv
+    def _count(x):
+        n_ls[0] += 1
+        return f(x)
+    try:
+        clsp.solver._pinv = _count
+        m = CLSP().solve(problem="ap", m=20, p=20, M=np.eye(400), final=False,
+                         b=np.r_[X.sum(1), X.sum(0), X.ravel()],
+                         bounds=(0, None))
+    finally:
+        clsp.solver._pinv = f
+    assert m.status["step1"] == "converged" and n_ls[0] <= 3, n_ls
+    assert _rel_err(m.zhat, X) < 1e-9
+
+def test_step2_polish_row_check():
+    # 2×2 table, row totals (1e8 + 1, 1e7), column totals (1, 1.1e8),
+    # x ≥ 0: the solver solution is accurate, but 5.0.1's polish fixed
+    # x₁₁ ≈ 1 at 0 (within tol_v = 1.2e4 of the bound) and accepted the
+    # result normwise, so that the column total 1 was fitted as 0
+    # the small cells come from the polish (the unknowns of the unmet rows
+    # are released), not from the accuracy of the solver
+    for kw in ({}, {"polishing": False}, {"solver": "CLARABEL"}):
+        b = np.array([1e8 + 1, 1e7, 1.0, 1.1e8])
+        m = CLSP().solve(problem="ap", m=2, p=2, b=b, bounds=(0, None),
+                         **kw)
+        X = m.x.reshape(2, 2)
+        assert m.status["final"] == "optimal" and m.status["polish"], kw
+        assert _rel_err(np.r_[X.sum(1), X.sum(0)], b) < 1e-6, (kw, X)
+    # totals (S, 1, 1, 1), x ≥ 0: every small total was fitted as 0
+    for S in (1e9, 1e10):
+        d = np.array([S, 1.0, 1.0, 1.0])
+        m = CLSP().solve(problem="ap", m=4, p=4, b=np.r_[d, d],
+                         bounds=(0, None))
+        X = m.x.reshape(4, 4)
+        assert m.status["final"] == "optimal" and m.status["polish"], S
+        assert _rel_err(np.r_[X.sum(1), X.sum(0)], np.r_[d, d]) < 1e-4, S
+    # S = 5e13: a small total of 1 is still above the floor 30·eps·f of
+    # its row (f ≈ ‖b‖) and is fitted (a floor of 100·eps·f: 0)
+    d = np.array([5e13, 1.0, 1.0, 1.0])
+    m = CLSP().solve(problem="ap", m=4, p=4, b=np.r_[d, d],
+                     bounds=(0, None))
+    X = m.x.reshape(4, 4)
+    fit = np.r_[X.sum(1)[1:], X.sum(0)[1:]]
+    assert m.status["polish"] and np.all(np.abs(fit - 1.0) < 0.1), fit
+    # known x₁₁ = 1e8 and x₂₂ = 1 with totals (62499999.875, 1): the
+    # unique minimizer has x₂₂ = 1 (5.0.1: 0, 'optimal', polish True)
+    b = np.array([62499999.875, 1.0, 62499999.875, 1.0, 1e8, 1.0])
+    m = CLSP().solve(problem="ap", m=2, p=2, M=np.eye(4)[[0, 3]], b=b,
+                     bounds=(0, None))
+    assert abs(np.ravel(m.x)[3] - 1.0) < 1e-6, m.x.ravel()
+    # a spanning tree, the other cells fixed by bounds (0, 0), with a
+    # unique solution: only the unknowns that the polish fixed are
+    # released, not those fixed by their bounds (5.0.1 and before: the
+    # cells 13.13 and 8.79 at 0, 'optimal', polish True)
+    X = np.array([[1900021.43, 0, 0, 0], [13.13, 0, 6255483502.37, 3698.63],
+                  [0, 0, 0, 197.25], [0, 8.79, 4135641885.97, 0]])
+    m = CLSP().solve(problem="ap", m=4, p=4, b=np.r_[X.sum(1), X.sum(0)],
+                     bounds=[(0, 0) if v == 0 else (0, None)
+                             for v in X.ravel()])
+    assert m.status["polish"] and _rel_err(m.x, X) < 1e-5, m.x
+    # a zero row total, whose w* from Step 1 is rounding noise (covered
+    # by the floor 30·eps·f): the polished zeros are kept
+    m = CLSP().solve(problem="ap", m=2, p=2, b=[45, 0, 0, 45],
+                     bounds=(0, None))
+    assert m.status["polish"] and np.all(m.x[1] == 0.0), m.x
+    # the check of each row in _polish itself: fixing the small unknown
+    # leaves row 2 unmet by 100 %, which the normwise check accepts; the
+    # unknown is then released
+    A = np.eye(2)
+    w = np.array([1e8, 1.0])
+    u = w.reshape(-1, 1)
+    lb, ub = np.zeros(2), np.full(2, np.inf)
+    for kw, x2 in (({}, 0.0),
+                   ({"tol_row": 1.49e-8, "floor_row": 1e-7}, 1.0)):
+        out, ok = clsp.solver._polish(A, np.eye(2), w, u, u, lb, ub,
+                                      1.49, 1.2e4, 1.49, 1e3, **kw)
+        assert ok and out[1, 0] == x2, (kw, out)
+    # row 2 has only an unknown fixed by lb = ub, which is never
+    # released, so that no candidate meets it: the first candidate is
+    # closer to the rows than u and is returned, not as polished (u has
+    # a larger error in row 1)
+    lb, ub = np.array([-np.inf, 0.9]), np.array([np.inf, 0.9])
+    u      = np.array([[1.5], [0.9]])
+    out, ok = clsp.solver._polish(A, np.eye(2), np.ones(2), np.zeros(2),
+                                  u, lb, ub, 1.49, 1.2e4, 1.0, 0.0,
+                                  1.49e-8, 1e-7)
+    assert not ok and np.allclose(out.ravel(), [1.0, 0.9]), out
+
+def test_step2_polish_release_certified():
+    # the small row x₅ = 3 is unmet by the first polished point; after
+    # x₅ is released, x₂ ∈ [−20, 70] (optimum 27, only in rows with large
+    # terms) crosses its bound and is fixed at −20 with a wrong-sign
+    # multiplier (−141) that the tolerance of the large terms (149) would
+    # accept: a point reached by a release is checked at the rounding level
+    S = 1e10
+    C = np.array([[1.0, 1, 0, 1, 0], [0, 1, 1, 0, 0], [0, 0, 0, 0, 1]])
+    b = C @ np.array([S, 27.0, 27.0 - S, 0.0, 3.0])
+    bounds = [(None, None), (-20, 70), (None, None), (None, 0), (0, None)]
+    for kw in ({}, {"solver": "CLARABEL"}):
+        z = CLSP().solve(C=C, b=b, bounds=bounds, **kw).z.ravel()
+        assert abs(z[1] - 27.0) < 1e-4 and abs(z[4] - 3.0) < 1e-4, (kw, z)
+
+def test_step2_polish_release_rows_certified():
+    # the slack z₆ = 12.39 of row 1 (terms of 1.1·10¹⁰): a point reached
+    # by a release that fixes it at 0 misses row 1 by 12.39, within
+    # `tolerance` of its terms but not at the rounding level, and is not
+    # kept (a check of those rows at `tolerance`: z₆ = 0, polish True)
+    C = np.array([[0.0, 0, 0, -3, 3], [-1, -3, 0, 0, -4], [0, 0, 0, 0, 4],
+                  [0, 4, 1, 0, 0]])
+    b = np.array([-5.5995032398274508e+09, -1.8540681154570638e+02,
+                  -3.7451429365102172e+01, 2.6045755513467827e+09])
+    bounds = [(10.161720725113561, None), (19.071975030033748, None),
+              (None, None), (1866501084.0716588, 1866501084.0716588),
+              (0, None)]
+    for kw in ({}, {"solver": "CLARABEL"}):
+        m = CLSP().solve(C=C, S=np.diag([1.0, 1, -1, -1]), b=b,
+                         bounds=bounds, slack_sign=True,
+                         Z=np.diag([1.0, 1, 1, 1, 0, 1, 1, 1, 1]), **kw)
+        z = m.z.ravel()
+        assert m.status["polish"], kw
+        assert abs(z[5] - 12.387525796890259) < 1e-4, (kw, z)
+
+def test_cv_alpha_refit_keeps_settings():
+    # cv_alpha(refit=True) refits with the cond_tolerance of the fit
+    # (5.0.1: reset to None, κ(A) 4.417 → 8.342) and with its CVXPY solver
+    kw = _cv_data()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        m   = CLSP().solve(**kw, cond_tolerance=0.2)
+        res = m.cv_alpha(folds=4, seed=3, refit=True)
+        ref = CLSP().solve(**kw, cond_tolerance=0.2, alpha=res["best"])
+    assert res["informative"] and m.cond_tolerance == 0.2
+    assert np.isclose(m.kappaA, ref.kappaA) and _close(m.x, ref.x, 1e-9)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        m   = CLSP().solve(**kw, alpha=0, solver="ECOS")
+        res = m.cv_alpha(folds=4, seed=3, refit=True)
+        m.corr()
+    assert m.solver_kwargs == {"solver": "ECOS"}
+    assert {f["solver"] for f in res["fits"]} == {"ECOS"}
+    assert res["informative"] and m.status["solver"] == "ECOS"
+
+def test_solver_options_not_reused_across_solvers():
+    # OSQP options without a solver name (α = 1) are not passed to the
+    # α < 1 fits, whose default solver (CLARABEL) rejects them
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        m   = CLSP().solve(**_cv_data(), eps_abs=1e-9, max_iter=200_000)
+        res = m.cv_alpha(folds=4, seed=3)
+    assert m.solver_kwargs == {"eps_abs": 1e-9, "max_iter": 200_000}
+    assert res["informative"] and all(res["valid"])
+    assert {(f["alpha"] == 1, f["solver"]) for f in res["fits"]} == {
+           (False, "CLARABEL"), (True, "OSQP")}
+    assert clsp.utils._solver_kw(m, 0.5) == {}
+    assert clsp.utils._solver_kw(m, 1.0) == m.solver_kwargs
+
+def test_refits_tolerate_solver_options():
+    # options that no solver checked at the fit (anchor feasible) or that
+    # cannot be copied or pickled do not abort the refits of the
+    # diagnostics: the refits drop them and keep `solver`
+    rng   = np.random.default_rng(1)
+    X     = rng.uniform(0.0, 3.0, (3, 3))
+    cells = rng.choice(9, 3, replace=False)
+    b     = np.r_[X.sum(1), X.sum(0),
+                  X.ravel()[cells] + 0.3 * rng.standard_normal(3)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        m = CLSP().solve(problem="ap", m=3, p=3, M=np.eye(9)[cells], b=b,
+                         bounds=(0, None), alpha=0.5, eps_abs=1e-9)
+        assert m.status["solver"] == "none (anchor feasible)"
+        m.ttest(sample_size=10, seed=1, simulate=True)  # CLARABEL: no eps_abs
+        m.cv_alpha(folds=2, seed=1)
+        m = CLSP().solve(problem="ap", m=3, p=3, M=np.eye(9)[[0, 4]],
+                         b=[1, 10, 10, 1, 10, 10, 0.5, 4.75],
+                         bounds=(0, None), solver="CLARABEL",
+                         handle=threading.Lock())
+        lock = m.solver_kwargs["handle"]               # shared, not copied
+        assert copy.deepcopy(m).solver_kwargs["handle"] is lock
+        assert pickle.loads(pickle.dumps(m.solver_kwargs)) == {
+               "solver": "CLARABEL"}                   # the lock left out
+        # copies of a subclass keep its slots (the model has no copy
+        # methods of its own)
+        Slotted = type("Slotted", (CLSP,), {"__slots__": ("tag",)})
+        s       = Slotted()
+        s.tag   = "T"
+        assert copy.copy(s).tag == copy.deepcopy(s).tag == "T"
+        m.corr()
+        m.ttest(sample_size=3, seed=1, simulate=True)
+        res = m.cv_alpha(folds=2, seed=1)
+        assert "CLARABEL" in {f["solver"] for f in res["fits"]}
+        assert {f["solver"] for f in res["fits"]} <= {
+               "CLARABEL", "none (anchor feasible)"}
+        # OSQP rejects a setting (here a misspelt max_iter) with a
+        # SolverError, not a TypeError
+        m = CLSP().solve(problem="ap", m=3, p=3, M=np.eye(9)[[0, 4]],
+                         b=[1, 10, 10, 1, 10, 10, 0.5, 4.75],
+                         bounds=(0, None), solver="OSQP", max_iters=10**6)
+        m.ttest(sample_size=6, seed=1, simulate=True)
+        assert m.nrmse_ttest_failures == 0
+        # cv_alpha(refit=True): its final refit keeps `solver` as well
+        rng   = np.random.default_rng(0)
+        X     = rng.uniform(0.0, 3.0, (4, 4))
+        cells = rng.choice(16, 8, replace=False)
+        b     = np.r_[X.sum(1), X.sum(0),
+                      X.ravel()[cells] + 0.3 * rng.standard_normal(8)]
+        m = CLSP().solve(problem="ap", m=4, p=4, M=np.eye(16)[cells], b=b,
+                         bounds=(0, None), solver="OSQP", max_iters=10**6)
+        res = m.cv_alpha(folds=2, seed=1, alphas=[0.0, 0.5, 1.0],
+                         refit=True)
+        assert res["informative"] and m.solver_kwargs == {"solver": "OSQP"}
+        assert m.status["final"] == "optimal" and m.status["polish"]
+        m.solve(alpha=0.5)
+    assert m.solver_kwargs == {} and m.status["final"] == "optimal"
 
 # Plain-script runner
 if __name__ == "__main__":
