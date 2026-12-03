@@ -2,7 +2,7 @@ import numpy as np
 from types import MethodType
 from .errors import CLSPError
 from .utils import CLSPCanonicalForm, CLSPCorrelogram, CLSPTTest
-from .utils import CLSPSummary, CLSPCVAlpha
+from .utils import CLSPSummary, CLSPCVAlpha, _Options
 from .solver import CLSPSolve
 
 class CLSP:
@@ -78,7 +78,20 @@ class CLSP:
 
         self.cond_tolerance : float or None
             Relative cutoff of the condition numbers as supplied to
-            `solve()` (None = the default); reused by the refits of `corr()`.
+            `solve()` (None = the default); reused by the refits of `corr()`,
+            `ttest()` and `cv_alpha()`.
+
+        self.solver_kwargs : dict
+            CVXPY options of the last `solve()` (`solver` and the solver
+            settings, {} if none were given); reused by the refits of
+            `corr()`, `ttest()` and `cv_alpha()`, at an α with another
+            default solver only if `solver` was given; options that the
+            solver of a refit rejects (a TypeError, e.g. an unknown name,
+            or OSQP's "Unrecognized settings"; e.g. given at a fit that
+            called no solver) are dropped there, `solver` is kept. Option
+            values are shared, not copied, by `copy.deepcopy()`; those
+            that the standard pickle cannot pickle are left out when the
+            model is pickled (with cloudpickle; its own functions need it).
 
         self.bounds : tuple, list or None
             Bounds on x as supplied: None, a (lo, hi) pair or a sequence of
@@ -314,6 +327,7 @@ class CLSP:
         self.Z: np.ndarray | None = None                # Bott–Duffin projector
         self.rcond: float | bool = False                # cutoff of A_k
         self.cond_tolerance: float | None = None        # cutoff of κ
+        self.solver_kwargs: dict = _Options()           # CVXPY options
         self.tolerance: float = float(np.sqrt(np.finfo(float).eps))
         self.iteration_limit: int = 50                  # limit of iterations
         self.bounds: tuple | list | None = None         # bounds on x

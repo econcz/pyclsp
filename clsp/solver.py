@@ -13,7 +13,7 @@ import scipy.linalg as la
 import cvxpy as cp
 from scipy.sparse import csc_matrix
 from scipy.optimize import lsq_linear, linprog
-from .utils import _numeric, _finite
+from .utils import _numeric, _finite, _Options
 
 def CLSPSolveInstance(
     self,
@@ -166,8 +166,14 @@ def CLSPSolveInstance(
           to the solver, since a loose bound degrades its accuracy;
         - polish: for α = 1, a verified solution is polished on its
           active set (status["polish"]); the polished point is kept only
-          if its objective is not larger than that of the solution (up
-          to the tolerance of the comparison with zhat).
+          if every row is met and its objective is not larger than that
+          of the solution (up to the tolerance of the comparison with
+          zhat). The variables that it fixed in an unmet row are
+          released, and a point so reached must meet the rows and the
+          sign conditions of its multipliers at the rounding level. If
+          no polished point meets every row, the one closest to the rows
+          is kept if it is closer than the solution (status["polish"]
+          False).
 
     alpha : float or None, default = None
         Regularization parameter in [0, 1]:
@@ -356,6 +362,10 @@ def CLSPSolveInstance(
             raise self.error("solver must be None or the name of a CVXPY "
                              "solver (a string).")
         kwargs["solver"] = kwargs["solver"].upper()
+    # the CVXPY options, reused by the refits of the diagnostics (their
+    # values are shared by the copies of the model)
+    self.solver_kwargs = _Options({k: v for k, v in kwargs.items()
+                                   if k != "rcond"})
     # (A), (b) Construct a conformable canonical form for the CLSP estimator
     if (C is not None or M is not None) or (m is not None and p is not None):
         self.canonize(problem, C, S, M, None, b,
@@ -750,9 +760,12 @@ def CLSPSolveInstance(
             (z_fin, s_fin, s_cvx), reason = kept, None
         polish = False
         if reason is None and s_all and self.alpha == 1:
+            # not worse than z_fin; every row within its own scale (with
+            # a floor of 30·eps·f, above the rounding noise of w*)
             z_fin, polish = _polish(A_k, U[:, keep], w, u0, z_fin,
                                     lb_u, ub_u, tol_a, tol_v, tol_ae,
-                                    f_tol)             # not worse than z_fin
+                                    f_tol, self.tolerance,
+                                    30.0 * np.finfo(float).eps * f_b)
         if reason is None:                             # common final check
             e_b    = np.max(np.r_[lb_u - z_fin[:, 0], z_fin[:, 0] - ub_u,
                                   0.0])
@@ -935,8 +948,12 @@ def CLSPSolve(
 
     # a failed (re)fit leaves the model as it was, not a mix of the new
     # inputs and the old solution
-    state = {k: copy.deepcopy(v) for k, v in self.__dict__.items()
-                                 if not isinstance(v, MethodType)}
+    # (the CVXPY option values are shared: e.g. a solver environment
+    # cannot be copied)
+    memo  = {id(v): v for v in (getattr(self, "solver_kwargs", None) or
+                                {}).values()}
+    state = {k: copy.deepcopy(v, memo) for k, v in self.__dict__.items()
+                                       if not isinstance(v, MethodType)}
     try:
         return CLSPSolveInstance(self, tolerance=tolerance, final=final,
                                  alpha=alpha, bounds=bounds,
@@ -966,9 +983,12 @@ def _bvls(
 
     Each pass solves the least-squares problem on the free columns, steps
     toward it up to the first blocking bound and releases the fixed
-    component with the largest KKT violation. The result is verified by
-    the KKT conditions. A cycle, `iteration_limit` passes or a failed
-    verification switch to scipy's BVLS with a RuntimeWarning.
+    component with the largest KKT violation above the rounding level of
+    its gradient. The result is verified by the KKT conditions, each
+    component against the scale of the terms of its own gradient (also
+    at a cycle). A cycle at a point that fails the verification,
+    `iteration_limit` passes or a failed verification switch to scipy's
+    BVLS with a RuntimeWarning.
 
     Parameters
     ----------
@@ -990,6 +1010,10 @@ def _bvls(
         passes tolerance · max|b| / max|A·Z| (the scale of z; tolerance
         if b = 0) converted to the units of u = D⁻¹·z, i.e. divided by d
         (unchanged without `scale`); if None, tolerance · max(1, max|b|).
+        A least-squares step beyond a bound by more than tol_b is
+        interpolated to the first blocking bound; within tol_b, the step
+        is clipped, and a component whose clip changes A·z by more than
+        the rounding level is fixed there and the free set solved again.
 
     Returns
     -------
@@ -1010,19 +1034,38 @@ def _bvls(
     fixed_at = np.where(free & ~F, 1, 0)
     tol_b    = (tolerance * max(1.0, np.max(np.abs(b), initial=0.0))
                 if tol_b is None else tol_b)           # units of u
-    s_g      = (np.linalg.norm(A) * np.linalg.norm(b) if np.any(b) else
-                np.linalg.norm(A) ** 2)                # scale of A'(Az - b)
-    tol_g    = tolerance * min(max(1.0, np.max(np.abs(A.T @ b),
-                                               initial=0.0)), s_g)
+    eps      = np.finfo(float).eps
     c_n      = np.linalg.norm(A, axis=0)               # column lengths
     c_w      = np.where(c_n > 0.0, c_n / max(np.max(c_n, initial=0.0),
                                              np.finfo(float).tiny), 1.0)
     # gradient per unit length of column j, w_j = ‖a_j‖₂ / max_k ‖a_k‖₂
     g_w      = lambda z: (A.T @ (A @ z - b)) / c_w
-    e_kkt    = lambda z, g: float(np.max(np.where(~var, 0.0,
-                                  np.where(z <= lb, -g,
-                                  np.where(z >= ub,  g, np.abs(g)))),
-                                  initial=0.0))        # largest violation
+    v_kkt    = lambda z, g: np.where(~var, 0.0,       # KKT violations
+                                     np.where(z <= lb, -g,
+                                     np.where(z >= ub,  g, np.abs(g))))
+    e_kkt    = lambda z, g: float(np.max(v_kkt(z, g), initial=0.0))
+    # KKT tolerances per component (units of g_w): a fixed component is
+    # released above the rounding level of its gradient, f_j = 10·eps·‖a_j‖₂
+    # ·ρ(z) / w_j with ρ(z) = ‖|A|·|z|‖₂ + ‖b‖₂ (the size of the terms of
+    # A·z - b; ‖A‖_F·‖z‖₂ is inflated by a large z_k on a short column), and
+    # z is accepted if every violation is ≤ tol_j = max(tolerance·(|A|ᵀ(|A|
+    # ·|z| + |b|))_j / w_j, f_j), i.e. relative to the terms of g_j; one
+    # normwise tolerance (5.0.1: tolerance·‖Aᵀb‖∞) hid the violation of a
+    # small component next to large ones: 3 < 4.47 for a cell of 1 in a
+    # table with a cell of 1e8; the norms are scaled (no overflow of ‖b‖₂)
+    A_abs    = np.abs(A)
+    nrm      = lambda v: (lambda s: s * np.linalg.norm(v / s)
+                          if 0.0 < s < np.inf else s)(float(np.max(
+                          np.abs(v), initial=0.0)))
+    n_b      = nrm(b)
+    rho_r    = lambda z: nrm(A_abs @ np.abs(z)) + n_b
+    f_j      = lambda z: 10.0 * eps * c_n * rho_r(z) / c_w
+    tol_j    = lambda z: np.maximum(np.maximum(
+                          tolerance * (A_abs.T @ (A_abs @ np.abs(z) +
+                                       np.abs(b))) / c_w,
+                          f_j(z)), np.finfo(float).tiny)
+    r_kkt    = lambda z, g: float(np.max(v_kkt(z, g) / tol_j(z),
+                                         initial=0.0)) # ≤ 1: accepted
     visited  = set()
     reason   = "iteration_limit"
     for n_pass in range(1, 1 + max(1, iteration_limit)):
@@ -1034,8 +1077,19 @@ def _bvls(
             lo    = F & (zs < lb - tol_b)
             hi    = F & (zs > ub + tol_b)
             if not np.any(lo | hi):
+                # within tol_b of a bound: clipped; if the clip changes A·z
+                # by more than the rounding level, ‖a_j‖₂·|zs_j - bound| >
+                # 10·eps·ρ(zs), also fixed there, and the free set is solved
+                # again (5.0.1 left it free, the others off their optimum:
+                # rows x₁ = -1, x₂ = 1, x₁ + x₂ = 0, x₃ = 1e8 and x ≥ 0
+                # gave x₂ = 1 instead of 0.5)
+                d_z  = np.maximum(np.maximum(lb - zs, zs - ub), 0.0)
+                out  = F & (c_n * d_z > 10.0 * eps * rho_r(zs))
                 z[F] = np.clip(zs[F], lb[F], ub[F])
-                break
+                if not out.any():
+                    break
+                F[out], fixed_at[out] = False, n_pass
+                continue
             t     = np.full(z.shape, np.inf)
             t[lo] = (lb[lo] - z[lo]) / (zs[lo] - z[lo])
             t[hi] = (ub[hi] - z[hi]) / (zs[hi] - z[hi])
@@ -1046,22 +1100,28 @@ def _bvls(
             F[hit], fixed_at[hit]    = False, n_pass
         # KKT conditions with the column-weighted gradient (a short column
         # with a small raw gradient can still fit b), else release the
-        # largest violation
+        # largest violation above the rounding level
         g   = g_w(z)
         kkt = np.where(var & ~F & (z == lb), -g,
-              np.where(var & ~F & (z == ub),  g, -np.inf)) - tol_g
-        if not np.any(kkt > 0):
+              np.where(var & ~F & (z == ub),  g, -np.inf))
+        if not np.any(kkt > f_j(z)):
             e_z = e_kkt(z, g)                          # full KKT check
-            if e_z <= tol_g:
+            r_z = r_kkt(z, g)
+            if r_z <= 1.0:
                 return z.reshape(-1, 1), free & ~F, fixed_at, "converged", e_z
-            reason = f"KKT error {e_z:.3e} > tol_g = {tol_g:.3e}"
+            reason = (f"KKT error {e_z:.3e}, {r_z:.3g} times its "
+                      f"componentwise tolerance")
             break
-        k_rel           = int(np.argmax(kkt))
+        k_rel           = int(np.argmax(np.where(kkt > f_j(z), kkt,
+                                                 -np.inf)))
         F[k_rel]        = True
         fixed_at[k_rel] = 0
         if (F.tobytes(), np.where(F, 0.0, z).tobytes()) in visited:
             reason = "cycle"
             F[k_rel], fixed_at[k_rel] = False, n_pass  # last feasible point
+            if r_kkt(z, g) <= 1.0:                     # accepted as above
+                return (z.reshape(-1, 1), free & ~F, fixed_at, "converged",
+                        e_kkt(z, g))
             break
         visited.add((F.tobytes(), np.where(F, 0.0, z).tobytes()))
     else:
@@ -1069,16 +1129,20 @@ def _bvls(
     e_z = e_kkt(z, g_w(z))
 
     # scipy's BVLS on the movable components, else the last feasible point
+    # (a tight tol: the default 1e-10 can stop just above tol_j)
     try:
         res = lsq_linear(A[:, var], b - A[:, ~var] @ z[~var],
-                         bounds=(lb[var], ub[var]), method="bvls")
+                         bounds=(lb[var], ub[var]), method="bvls",
+                         tol=1e-15)
         if res.status < 1:
             raise ValueError(res.message)
         z_s      = z.copy()
         z_s[var] = np.clip(res.x, lb[var], ub[var])
         e_s      = e_kkt(z_s, g_w(z_s))
-        if e_s > tol_g:
-            raise ValueError(f"KKT error {e_s:.3e} > tol_g = {tol_g:.3e}")
+        r_s      = r_kkt(z_s, g_w(z_s))
+        if r_s > 1.0:
+            raise ValueError(f"KKT error {e_s:.3e}, {r_s:.3g} times its "
+                             f"componentwise tolerance")
         fixed = free & ~var
         fixed[np.flatnonzero(var)[res.active_mask != 0]] = True
         fixed_at[fixed & (fixed_at == 0)] = n_pass + 1
@@ -1105,6 +1169,8 @@ def _polish(
     tol_set: float,
     tol_eq: float | None = None,
     tol_f: float = 0.0,
+    tol_row: float = 0.0,
+    floor_row: float = 0.0,
 ) -> tuple:
     """
     Polish a Step 2 solution u (α = 1) on its active set.
@@ -1112,8 +1178,26 @@ def _polish(
     The components within `tol_set` (then `tolerance`) of a finite bound
     are fixed at it, and u0 is projected onto A·u = w on the free set.
     The result is kept if its bound violation and the KKT sign violation
-    are ≤ `tolerance`, ‖A·u - w‖₂ ≤ `tol_eq` and its objective
-    ‖u - u0‖₂² exceeds that of u by at most `tol_f`.
+    are ≤ `tolerance`, ‖A·u - w‖₂ ≤ `tol_eq`, every row satisfies
+    |A·u - w|_i ≤ `tol_row`·(|A|·|u| + |w|)_i + `floor_row` and its
+    objective ‖u - u0‖₂² exceeds that of u by at most `tol_f`. A
+    candidate that fails the check of the rows has the components it
+    fixed in its unmet rows (not those with lb = ub, nor those whose
+    entries there are rounding noise, ≤ n·eps·max|A|, n = max(A.shape))
+    released and is projected again; then the components that cross a
+    bound by more than `tolerance` are fixed again and those whose
+    multipliers have the wrong sign are released, until an active set
+    repeats (at most 21 sets of each detection). A candidate reached by a
+    release is kept only if it meets the rows and the sign conditions at
+    the rounding level (each row within 10·n·eps of its terms plus
+    `floor_row`; each multiplier within 100·n·eps of its own terms plus
+    the largest ones, its coefficients at the rounding noise ignored),
+    since a release can also free a component that the solution keeps at
+    its bound. If none is kept, of the first candidates (of `tol_set` and
+    `tolerance`) that failed only the rows, the one with the smallest
+    largest ratio of a row's error to its tolerance is returned, not as
+    polished, if that ratio is smaller than for u (neither meets the rows;
+    the one closer to them is kept).
 
     Parameters
     ----------
@@ -1130,53 +1214,125 @@ def _polish(
         Tolerance of ‖A·u - w‖₂ (`tolerance` if None).
     tol_f : float, default = 0.0
         Allowed increase of the objective over that of u.
+    tol_row, floor_row : float, default = 0.0
+        Relative tolerance (the user's `tolerance`) and absolute floor
+        (rounding level of the rows) of the check of each row; a fixed
+        small unknown that a row needs leaves that row unmet by 100 %,
+        which ‖A·u - w‖₂ ≤ `tol_eq`, in the scale of the largest rows,
+        does not detect. 0 and 0 skip the check.
 
     Returns
     -------
     tuple
-        (u, polished): the polished estimate (else u) and True/False.
+        (u, polished): the polished estimate (else u, or the first
+        candidate closest to the rows) and True/False.
     """
     # tolerance of ‖A·u - w‖₂
     tol_eq     = tolerance if tol_eq is None else tol_eq
     u_s, u0, w = u.ravel(), u0.ravel(), w.ravel()
     # not worse than u
     f_max      = float(np.sum((u_s - u0) ** 2)) + tol_f
+    # relative rounding level of a candidate after a release: of its
+    # multipliers (e_r) and of its rows (e_c)
+    e_r        = 100.0 * max(A.shape) * np.finfo(float).eps
+    e_c        = 10.0 * max(A.shape) * np.finfo(float).eps
+    # ratio of each row's error to its tolerance c·(|A|·|v| + |w|) +
+    # floor_row (≤ 1: row met)
+    A_abs      = np.abs(A)
+    # entries of A_k at the rounding noise (e.g. of a rank-deficient A),
+    # which do not tie a component to a row
+    a_tiny     = (max(A.shape) * np.finfo(float).eps *
+                  np.max(A_abs, initial=0.0))
+    r_rows     = lambda v, c: (np.abs(A @ v - w) / np.maximum(
+                               c * (A_abs @ np.abs(v) + np.abs(w)) +
+                               floor_row, np.finfo(float).tiny)
+                               if tol_row > 0.0 or floor_row > 0.0 else
+                               np.zeros(w.size))
+    u_min, r_min = None, np.inf                        # rows unmet
     B          = U.T @ A                               # A in the U_k basis
     for tol_s in (tol_set, tolerance):
-        # active set and the projection on F; a near-null direction of
-        # B[:, F] (e.g. two almost equal columns) can move u_F far along it,
-        # so the objective is checked as well
         at_lb = np.isfinite(lb) & (u_s - lb <= tol_s)
         at_ub = np.isfinite(ub) & (ub - u_s <= tol_s) & ~at_lb
-        F     = ~(at_lb | at_ub)                       # free set
-        I     = ~F & (lb < ub)                         # sign conditions
-        u_p   = np.where(at_lb, lb, np.where(at_ub, ub, u_s))
-        U_F, s_F, Vt_F = _svd(B[:, F])                 # F may be empty
-        k_F    = s_F > (max(B[:, F].shape) * np.finfo(float).eps *
-                        np.max(s_F, initial=0.0))      # cutoff of la.pinv
-        P_inv  = (Vt_F[k_F].T / s_F[k_F]) @ U_F[:, k_F].T
-        u_p[F] = u0[F] + P_inv @ (U.T @ (w - A[:, ~F] @ u_p[~F]) -
-                                  B[:, F] @ u0[F])
-        u_c    = np.clip(u_p, lb, ub)                  # verify the clipped
-        if (np.max(np.r_[lb - u_p, u_p - ub, 0.0]) > tolerance or
-            np.linalg.norm(A @ u_c - w) > tol_eq or
-            np.sum((u_c - u0) ** 2) > f_max):
-            continue
-        # bound multipliers μ = h - G·t ≥ 0 (t: free equality multipliers)
-        y = P_inv.T @ (u_p[F] - u0[F])                 # u_F - u0_F = Pᵀ·y
-        N = _null_space(U_F[:, k_F].T)                 # B_Fᵀ·N = 0
-        s = np.where(at_lb, 1.0, -1.0)[I]
-        h = s * (u_p - u0 - B.T @ y)[I]
-        G = s.reshape(-1, 1) * (B[:, I].T @ N)
-        t = np.zeros(N.shape[1])
-        if I.any() and N.shape[1] and np.min(h) < -tolerance:
-            res = linprog(np.r_[t, 1.0],               # min max(-μ)
-                          A_ub=np.c_[G, -np.ones(I.sum())], b_ub=h,
-                          bounds=[(None, None)] * t.size + [(0.0, None)],
-                          method="highs")
-            t   = res.x[:-1] if res.status == 0 else t
-        if np.max(np.r_[G @ t - h, 0.0]) <= tolerance:
-            return u_c.reshape(-1, 1), True
+        seen  = set()                                  # active sets tried
+        while len(seen) <= min(2 * u_s.size, 20):      # ≤ 21 sets
+            key = (at_lb.tobytes(), at_ub.tobytes())
+            if key in seen:
+                break
+            seen.add(key)
+            rel_c = len(seen) > 1                      # after a release
+            # projection on F; a near-null direction of B[:, F] (e.g. two
+            # almost equal columns) can move u_F far along it, so the
+            # objective is checked as well
+            F     = ~(at_lb | at_ub)                   # free set
+            I     = ~F & (lb < ub)                     # sign conditions
+            u_p   = np.where(at_lb, lb, np.where(at_ub, ub, u_s))
+            U_F, s_F, Vt_F = _svd(B[:, F])             # F may be empty
+            k_F    = s_F > (max(B[:, F].shape) * np.finfo(float).eps *
+                            np.max(s_F, initial=0.0))  # cutoff of la.pinv
+            P_inv  = (Vt_F[k_F].T / s_F[k_F]) @ U_F[:, k_F].T
+            u_p[F] = u0[F] + P_inv @ (U.T @ (w - A[:, ~F] @ u_p[~F]) -
+                                      B[:, F] @ u0[F])
+            lo     = F & (u_p < lb - tolerance)        # bound violated
+            hi     = F & (u_p > ub + tolerance) & ~lo
+            if rel_c and (lo | hi).any():              # fixed again
+                at_lb, at_ub = at_lb | lo, at_ub | hi
+                continue
+            u_c    = np.clip(u_p, lb, ub)              # verify the clipped
+            if (lo | hi).any() or np.sum((u_c - u0) ** 2) > f_max:
+                break
+            e_ok   = np.linalg.norm(A @ u_c - w) <= tol_eq
+            # bound multipliers μ = h - G·t ≥ 0 (t: free equality
+            # multipliers) within `tolerance`, after a release within the
+            # rounding level of their terms |u - u0| + |B|ᵀ·|y|
+            y = P_inv.T @ (u_p[F] - u0[F])             # u_F - u0_F = Pᵀ·y
+            N = _null_space(U_F[:, k_F].T)             # B_Fᵀ·N = 0
+            s = np.where(at_lb, 1.0, -1.0)[I]
+            h = s * (u_p - u0 - B.T @ y)[I]
+            G = s.reshape(-1, 1) * (B[:, I].T @ N)
+            if rel_c:                                  # rounding noise of G
+                G = np.where(np.abs(G) <= e_r * (np.abs(B[:, I].T) @
+                                                 np.abs(N)), 0.0, G)
+            t = np.zeros(N.shape[1])
+            d = (np.abs(u_p - u0) + np.abs(B.T) @ np.abs(y))[I]
+            d = (e_r * (d + np.max(d, initial=0.0)) if rel_c else
+                 np.full(I.sum(), tolerance))
+            # min max(-μ / d); a first candidate first unscaled (the
+            # tolerances of HiGHS are absolute: either can find a t)
+            for c_d in ((d,) if rel_c else (np.ones(I.sum()), d)):
+                if not (I.any() and N.shape[1] and np.any(h - G @ t < -d)):
+                    break
+                res = linprog(np.r_[np.zeros(N.shape[1]), 1.0],
+                              A_ub=np.c_[G / c_d.reshape(-1, 1),
+                                         -np.ones(I.sum())],
+                              b_ub=h / c_d,
+                              bounds=[(None, None)] * t.size +
+                                     [(0.0, None)],
+                              method="highs")
+                t   = res.x[:-1] if res.status == 0 else t
+            mu = h - G @ t
+            if not rel_c and np.any(mu < -d):          # wrong signs
+                break
+            # rows within tol_row (first candidate) or the rounding level
+            r_i = r_rows(u_c, e_c if rel_c else tol_row)
+            if e_ok and np.max(r_i, initial=0.0) <= 1.0 and np.all(mu >= -d):
+                return u_c.reshape(-1, 1), True
+            if not rel_c and e_ok and np.max(r_i) < r_min:
+                u_min, r_min = u_c, float(np.max(r_i))
+            # a component fixed here, not by lb = ub, that an unmet row
+            # needs (e.g. a small cell at 0 next to large ones) is released,
+            # after a release also one with a wrong sign
+            rel    = (A_abs[r_i > 1.0] > a_tiny).any(axis=0)
+            rel[I] = rel[I] | (mu < -d)
+            rel    = rel & I
+            if not rel.any():
+                break
+            at_lb, at_ub = at_lb & ~rel, at_ub & ~rel
+    # no first candidate meets every row: the one closest to them, if it is
+    # closer than u (a rejected polish can still beat a noisy u), not as
+    # polished
+    if u_min is not None and r_min < np.max(r_rows(u_s, tol_row),
+                                            initial=0.0):
+        return u_min.reshape(-1, 1), False
     return u, False
 
 def _in_Z(
