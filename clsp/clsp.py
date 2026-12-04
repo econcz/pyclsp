@@ -166,9 +166,9 @@ class CLSP:
               (no equality rows)" if the anchor is infeasible and the
               system has no rows or columns (the clipped anchor is then
               the exact minimizer);
-            - "retry": reason of a CLARABEL retry;
-            - "polish": whether the α = 1 solution was polished on its
-              active set (None if Step 2 is skipped);
+            - "retry": reasons of the Step 2 retries ("; "-separated);
+            - "polish": whether the Step 2 solution was polished (on its
+              active set, α ≤ 1; None if Step 2 is skipped);
             - "tol_v": bound tolerance of the verification;
             - "kkt_error", "bound_error", "eq_error": the achieved errors
               (Step 1 KKT, bounds, ‖A_k·z - w*‖₂);

@@ -298,7 +298,7 @@ def CLSPCorrelogram(
         k       = self.C_idx[0]
         p       = self.C_idx[1]
         C_canon = self.A[:k]
-        norms   = np.linalg.norm(C_canon, axis=1)
+        norms   = _norm2(C_canon, axis=1)
         # nan without a pair of rows (as in rclsp, no warning)
         self.rmsa = (lambda C: np.sqrt(np.sum([
             np.dot(C[i] / norms[i], C[j] / norms[j]) ** 2
@@ -313,7 +313,7 @@ def CLSPCorrelogram(
         k                 = self.C_idx[0]
         p                 = self.C_idx[1]
         C_canon           = self.A[:k]
-        norms             = np.linalg.norm(C_canon, axis=1)
+        norms             = _norm2(C_canon, axis=1)
         self.rmsa_i       = [None] * k
         self.rmsa_dkappaC = [None] * k
         self.rmsa_dkappaB = [None] * k
@@ -346,14 +346,11 @@ def CLSPCorrelogram(
                 self.rmsa_dkappaB[i] = (tmp.kappaB - self.kappaB)
                 self.rmsa_dkappaA[i] = (tmp.kappaA - self.kappaA)
                 self.rmsa_dnrmse[i]  = (tmp.nrmse - self.nrmse)
-                self.rmsa_dzhat[i]   = (np.linalg.norm(tmp.zhat) -
-                                        np.linalg.norm(self.zhat))
-                self.rmsa_dz[i]      = (np.linalg.norm(tmp.z) -
-                                        np.linalg.norm(self.z))
-                self.rmsa_dx[i]      = (np.linalg.norm(tmp.x, ord='fro' if
-                                        tmp.x.ndim > 1 else None) -
-                                        np.linalg.norm(self.x, ord='fro' if
-                                        self.x.ndim > 1 else None))
+                # (range-safe norms; of x, the Frobenius norm)
+                self.rmsa_dzhat[i]   = (_norm2(tmp.zhat) -
+                                        _norm2(self.zhat))
+                self.rmsa_dz[i]      = (_norm2(tmp.z) - _norm2(self.z))
+                self.rmsa_dx[i]      = (_norm2(tmp.x) - _norm2(self.x))
         failures           = [f for f in failures if f is not None]
         self.rmsa_failures = len(failures)
         if failures:
@@ -428,9 +425,11 @@ def CLSPTTest(
     dict
         Dictionary with test results and null distribution statistics:
         {
-            'p_one_left'  : P(nrmse ≤ null mean),
-            'p_one_right' : P(nrmse ≥ null mean),
-            'p_two_sided' : 2-sided t-test p-value,
+            'p_one_left'  : left-tail t-test p-value P(T ≤ t), T ~
+                            t(sample_size − 1), small if nrmse < null mean,
+            'p_one_right' : right-tail t-test p-value P(T ≥ t), small if
+                            nrmse > null mean,
+            'p_two_sided' : two-sided t-test p-value 2·P(T ≥ |t|),
             'nrmse'       : observed value,
             'mean_null'   : mean of null distribution,
             'std_null'    : std of null distribution,
@@ -515,8 +514,8 @@ def CLSPTTest(
                     b         = (self.b if not partial else
                                  self.b[self.C_idx[0]:])
                     self.nrmse_ttest[i] = (lambda residuals, sd:
-                        np.linalg.norm(residuals) / np.sqrt(sd.shape[0]) /
-                        np.std(sd) if np.std(sd) > 0 else
+                        _norm2(residuals) / np.sqrt(sd.shape[0]) /
+                        _std(sd) if _std(sd) > 0 else
                         np.inf)(bootstrap.ravel(), b)
             # (re)generate a parametric Monte Carlo sample
             else:
@@ -562,7 +561,7 @@ def CLSPTTest(
         t_stat  = ((nrmse - mean_null) /
                    (std_null / np.sqrt(sample_size)))
         p_left  = stats.t.cdf(t_stat, df=sample_size - 1)
-        p_right = 1 - p_left
+        p_right = stats.t.sf(t_stat, df=sample_size - 1)  # not 1 − p_left
         p_two   = stats.t.sf(abs(t_stat), df=sample_size - 1) * 2
     else:
         warnings.warn("The null NRMSE sample has zero variance; p-values "
@@ -592,9 +591,10 @@ def CLSPCVAlpha(
     held out. For each fold and each α in `alphas`, the model is refitted
     without the held-out rows, b_M of the held-out rows is predicted by M·x,
     and the root mean squared prediction error (RMSE) is recorded. A failed
-    fold fit is retried once with CLARABEL; an α with a failed fold is
-    invalid (nan scores, a RuntimeWarning). Ties are resolved in favor of
-    the largest valid α (α = 1 if it is a candidate).
+    fold fit is retried once with CLARABEL (the reason of the failure in
+    'fits'); an α with a failed fold is invalid (nan scores, a
+    RuntimeWarning). Ties are resolved in favor of the largest valid α
+    (α = 1 if it is a candidate).
 
     The result is not informative (best = 1.0, a RuntimeWarning, no refit
     with `refit`) in these cases:
@@ -640,8 +640,9 @@ def CLSPCVAlpha(
             'valid'        : whether all folds of each α are valid,
             'failures'     : failed fold fits, {'alpha', 'fold', 'reason'},
             'fits'         : fold fits, {'alpha', 'fold', 'solver',
-                             'retry', 'valid'} (retry: reason of a
-                             CLARABEL retry or None)
+                             'retry', 'valid'} (retry: reasons of the
+                             Step 2 retries, or the reason of the fold
+                             fit's retry with CLARABEL, or None)
         }
 
     Examples
@@ -742,7 +743,7 @@ def CLSPCVAlpha(
                         continue
                     e          = (self.b[k + h, 0] -   # e = b_M - M·x
                                   self.A_base[k + h, :n] @ tmp.z[:n, 0])
-                    rmse[a, f] = np.sqrt(np.mean(e ** 2))
+                    rmse[a, f] = _rms(e)
     rmse[~valid] = np.nan                              # no partial scores
     mean  = np.mean(rmse, axis=1)
     i_one = int(np.argmax(np.where(valid, alphas, -np.inf)))
@@ -755,7 +756,7 @@ def CLSPCVAlpha(
     if reason is None and np.sum(valid) < 2:
         reason = "no valid α" if not np.any(valid) else "one valid α"
     # scale of b_M: ties also if RMSE = 0
-    s_b = np.sqrt(np.mean(self.b[k:] ** 2))
+    s_b = _rms(self.b[k:])
     tie = lambda v: self.tolerance * max(abs(v), s_b)
     if reason is None and (np.nanmax(np.abs(mean - mean[i_one])) <=
                            tie(mean[i_one])):
@@ -1185,4 +1186,55 @@ def _finite(x):
         return bool(np.isfinite(float(x)))
     except (TypeError, ValueError, OverflowError):
         return False
-# an extra line to even the total number
+
+def _exp2(m):
+    """
+    Return the binary exponent k of m = f·2^k, 0.5 ≤ f < 1 (0 for m = 0,
+    inf or NaN, which the scaling by 2^-k then leaves as they are).
+    """
+    m = np.asarray(m, dtype=np.float64)
+    return np.frexp(np.where(np.isfinite(m), m, 0.0))[1]
+
+def _norm2(v, axis=None):
+    """
+    Return ‖v‖₂ (of all entries, or along `axis`) without overflow or
+    underflow: np.linalg.norm squares the entries, so that rho and the
+    residual of C = [[1], [0]], b = (s, s) were inf at s = 1e155 and 0 at
+    s = 1e-170 (the exact value is |s|). The entries are divided by the
+    power of 2 of the largest one, which is exact: where no square
+    overflows or underflows, the result is that of np.linalg.norm, bit
+    for bit. 0 for an empty or zero `v`; inf or NaN if `v` holds them.
+    """
+    a = np.abs(np.asarray(v, dtype=np.float64))
+    if axis is None:
+        a = a.ravel(order="K")
+        k = _exp2(np.max(a, initial=0.0))
+        return np.float64(np.ldexp(np.linalg.norm(np.ldexp(a, -k)), k))
+    k = _exp2(np.max(a, axis=axis, keepdims=True, initial=0.0))
+    return np.ldexp(np.linalg.norm(np.ldexp(a, -k), axis=axis,
+                                   keepdims=True), k).squeeze(axis=axis)
+
+def _std(x):
+    """
+    Return the population standard deviation of `x` (np.std), scaled as
+    in _norm2 (np.std squares the deviations: inf for entries of 1e155,
+    0 for entries of 1e-170); 0 for an empty `x` and for finite entries
+    that are all exactly equal (np.std of three entries of 0.1 is 1.4e-17,
+    as their mean rounds: NRMSE was 5.9e15 and R² -3.5e31 instead of inf
+    and NaN).
+    NaN and inf entries are left to np.std.
+    """
+    a = np.asarray(x, dtype=np.float64)
+    if not a.size or (np.all(np.isfinite(a)) and np.all(a == a.flat[0])):
+        return 0.0
+    k = _exp2(np.max(np.abs(a)))
+    return float(np.ldexp(np.std(np.ldexp(a, -k)), k))
+
+def _rms(x):
+    """
+    Return sqrt(mean(x²)), the root mean square of `x`, scaled as in
+    _norm2 (NaN for an empty `x`, as np.mean).
+    """
+    a = np.asarray(x, dtype=np.float64)
+    k = _exp2(np.max(np.abs(a), initial=0.0))
+    return float(np.ldexp(np.sqrt(np.mean(np.ldexp(a, -k) ** 2)), k))
