@@ -1,5 +1,5 @@
 """
-Regression and acceptance tests for pyclsp 5.1.0.
+Regression and acceptance tests for pyclsp 5.1.2.
 
 The references are computed with numpy, scipy and cvxpy only. Runs under
 pytest or as a plain script: `python tests/test_clsp.py`. With the
@@ -101,7 +101,7 @@ def _close(a, b, tol=TOL):
 def test_imports_package_under_test():
     path = Path(clsp.__file__).resolve().parent
     assert (path != ROOT / "clsp") if INSTALLED else (path == ROOT / "clsp")
-    assert clsp.__version__ == "5.1.0"
+    assert clsp.__version__ == "5.1.2"
 
 # 1. Canonical form
 def test_canonical_form_general():

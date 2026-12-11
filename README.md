@@ -4,6 +4,8 @@
 
 The method is described in Bolotov (2025), see [Bibliography](#bibliography). Changes between versions are listed in [CHANGELOG.md](https://github.com/econcz/pyclsp/blob/main/CHANGELOG.md).
 
+The same estimator is available in R ([rclsp](https://cran.r-project.org/package=rclsp) 3.1.0, which implements the methodology of pyclsp 5.1.0), Julia ([CLSPModels.jl](https://github.com/econcz/CLSPModels.jl) 1.0.0, a port of rclsp), MATLAB ([mclsp](https://github.com/econcz/mclsp) 1.1.2, which needs the Optimization Toolbox only for α < 1, and [mclspl2](https://github.com/econcz/mclspl2) 1.1.2 for α = 1 without it) and Stata ([`clsp`](https://github.com/econcz/stata-clsp) 2.1.0, which calls pyclsp, and [`clspl2`](https://github.com/econcz/stata-clspl2) 2.1.0, a Mata port for α = 1). They follow the same methodology, and their READMEs and help files contain similar examples with their output (examples with random data differ by the random-number generator).
+
 ## Contents
 
 - [Installation](#installation)

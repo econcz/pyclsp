@@ -1,6 +1,6 @@
 [project]
 name = "pyclsp"
-version = "5.1.0"
+version = "5.1.2"
 description = "Modular Two-Step Convex Optimization Estimator for Ill-Posed Problems"
 readme = "README.md"
 requires-python = ">=3.11"

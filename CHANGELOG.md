@@ -3,6 +3,13 @@
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). Earlier versions are listed as published on PyPI, with their release dates; changes made between two releases are listed under the later one.
 
 
+## [5.1.2] – 2026-12-11
+
+### Documentation
+
+- The README and the package docstring name the implementations in R (rclsp), Julia (CLSPModels.jl), MATLAB (mclsp, mclspl2) and Stata (clsp, clspl2), as their documentation names this package. The code is unchanged.
+
+
 ## [5.1.0] – 2026-12-04
 
 The bounded first step judges every variable against the magnitude of its own terms, and the α = 1 polish of the second step checks every row and releases the variables that an unmet row needs, so that small cells next to large ones are no longer set to their bound; the diagnostic refits keep the `cond_tolerance` and the CVXPY options of the fit. The second step also checks every row of the point it returns, and it is solved in the correction from the bounded first-step fit with every row scaled to its own terms and every bound to the size of its variable, and the variables that a row holds at a bound are set to it, so that its solvers meet small rows next to large ones for every α; with a diagonal `Z`, its solution is then polished to the exact minimizer for every α, so that small variables next to large ones are also optimal. Every tolerance of a row or a variable is componentwise, with an absolute floor equal to the rounding error of the quantity computed, and the least-squares solves of the first step are refined once in the rows, so that they meet small rows next to large ones with any BLAS. Exact zero rows are left out of `A`_k, blocks of `A` with no unknown in common are solved apart when their scales differ by more than 10⁶, and a warning reports a connected block whose rows differ in scale by more than 10¹², the supported range.
